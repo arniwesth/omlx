@@ -138,19 +138,21 @@ _REPLAY = """
         int keep = keep_rows[b_idx];
         float lane_g = 0.0f, lane_b = 0.0f;
         if (int(lane) < keep) {
+            __REPLAY_RT_LANE__
             __REPLAY_AB__
         }
         for (int t = 0; t < keep; ++t) {
+            __REPLAY_RT_STEP__
             float gt = simd_shuffle(lane_g, ushort(t));
             float bt = simd_shuffle(lane_b, ushort(t));
-            auto kp = pk + ((b_idx * P + t) * Hk + hk) * Dk + lane * NK;
+            auto kp = pk + ((b_idx * P + rt) * Hk + hk) * Dk + lane * NK;
             float kv = 0.0f;
             for (int i = 0; i < NK; ++i) {
                 st[i] = st[i] * gt;
                 kv += st[i] * kp[i];
             }
             kv = simd_sum(kv);
-            float delta = (pv[((b_idx * P + t) * Hv + hv) * Dv + dv] - kv) * bt;
+            float delta = (pv[((b_idx * P + rt) * Hv + hv) * Dv + dv] - kv) * bt;
             for (int i = 0; i < NK; ++i)
                 st[i] = st[i] + kp[i] * delta;
         }
@@ -225,17 +227,22 @@ _NORM_GATE = """
 """
 
 
-_REPLAY_AB_UNPACKED = """int gi = (b_idx * P + lane) * Hv + hv;
+_REPLAY_AB_UNPACKED = """int gi = (b_idx * P + rt_lane) * Hv + hv;
             lane_g = gdn_decay(pa[gi], dtb, neg_a);
             lane_b = gdn_beta(pb[gi]);"""
 
-_REPLAY_AB_PACKED = """uint pbase = (b_idx * uint(P) + lane) * uint(P_PROJ_S);
+_REPLAY_AB_PACKED = """uint pbase = (b_idx * uint(P) + uint(rt_lane)) * uint(P_PROJ_S);
             lane_g = gdn_decay(pproj[pbase + uint(PA_OFF) + hv], dtb, neg_a);
             lane_b = gdn_beta(pproj[pbase + uint(PB_OFF) + hv]);"""
 
 
-def _kernel(main: bool, replay: bool, packed_replay: bool = False):
-    key = (main, replay, bool(packed_replay))
+def _kernel(
+    main: bool,
+    replay: bool,
+    packed_replay: bool = False,
+    path_replay: bool = False,
+):
+    key = (main, replay, bool(packed_replay), bool(path_replay))
     kernel = _KERNELS.get(key)
     if kernel is not None:
         return kernel
@@ -247,10 +254,26 @@ def _kernel(main: bool, replay: bool, packed_replay: bool = False):
             inputs += ["pk", "pv", "pproj", "keep_rows"]
         else:
             inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
+        if path_replay:
+            inputs.append("keep_path")
         outputs.append("state_out")
-        body += _REPLAY.replace(
-            "__REPLAY_AB__",
-            _REPLAY_AB_PACKED if packed_replay else _REPLAY_AB_UNPACKED,
+        body += (
+            _REPLAY.replace(
+                "__REPLAY_RT_LANE__",
+                "int rt_lane = keep_path[b_idx * 16 + lane];"
+                if path_replay
+                else "int rt_lane = int(lane);",
+            )
+            .replace(
+                "__REPLAY_RT_STEP__",
+                "int rt = keep_path[b_idx * 16 + t];"
+                if path_replay
+                else "int rt = t;",
+            )
+            .replace(
+                "__REPLAY_AB__",
+                _REPLAY_AB_PACKED if packed_replay else _REPLAY_AB_UNPACKED,
+            )
         )
     if main:
         inputs += ["q", "k", "v", "a", "b"]
@@ -261,6 +284,7 @@ def _kernel(main: bool, replay: bool, packed_replay: bool = False):
         + ("_main" if main else "")
         + ("_replay" if replay else "")
         + ("_pproj" if (replay and packed_replay) else "")
+        + ("_path" if (replay and path_replay) else "")
     )
     kernel = mx.fast.metal_kernel(
         name=name,
@@ -380,7 +404,9 @@ _MEGA_BODY = """
             }
         }
         __REPLAY_STEP__
-        for (int t = 0; t < T; ++t) {
+        __TREE_SAVE_DECL__
+        for (int step = 0; step < T; ++step) {
+            __TREE_STEP_HEAD__
             float gt = tg_g[t];
             float bt = tg_b[t];
             auto kp = sk + t * Dk + lane * NK;
@@ -413,6 +439,7 @@ _MEGA_BODY = """
                 sy[t * Dv + dv0] = static_cast<float>(static_cast<InT>(acc0));
                 sy[t * Dv + dv1] = static_cast<float>(static_cast<InT>(acc1));
             }
+            __TREE_STEP_TAIL__
         }
         if (pair + 1 < PAIRS) {
             for (int i = 0; i < NK; ++i) {
@@ -462,6 +489,7 @@ _MEGA_REPLAY_DECL = """
 
 _MEGA_REPLAY_LOAD = """
     if (sg == 1 && int(lane) < keep) {
+        __MEGA_REPLAY_RT_LANE__
         __MEGA_REPLAY_AB__
     }
 """
@@ -480,11 +508,11 @@ _MEGA_MAIN_ZP_PACKED = (
     " + uint(Z_OFF) + hv * 128 + lane * 4;"
 )
 
-_MEGA_REPLAY_AB_UNPACKED = """int gi = (b_idx * P + lane) * Hv + hv;
+_MEGA_REPLAY_AB_UNPACKED = """int gi = (b_idx * P + rt_lane) * Hv + hv;
         tg_pg[lane] = gdn_decay(pa[gi], dtb, neg_a);
         tg_pb[lane] = gdn_beta(pb[gi]);"""
 
-_MEGA_REPLAY_AB_PACKED = """uint pbase = (b_idx * uint(P) + lane) * uint(P_PROJ_S);
+_MEGA_REPLAY_AB_PACKED = """uint pbase = (b_idx * uint(P) + uint(rt_lane)) * uint(P_PROJ_S);
         tg_pg[lane] = gdn_decay(pproj[pbase + uint(PA_OFF) + hv], dtb, neg_a);
         tg_pb[lane] = gdn_beta(pproj[pbase + uint(PB_OFF) + hv]);"""
 
@@ -494,9 +522,10 @@ _MEGA_REPLAY_OUT_BASE = """
 
 _MEGA_REPLAY_STEP = """
         for (int t = 0; t < keep; ++t) {
+            __MEGA_REPLAY_RT_STEP__
             float gt = tg_pg[t];
             float bt = tg_pb[t];
-            auto kp = pk + ((b_idx * P + t) * Hk + hk) * Dk + lane * NK;
+            auto kp = pk + ((b_idx * P + rt) * Hk + hk) * Dk + lane * NK;
             float kv0 = 0.0f, kv1 = 0.0f;
             float kreg[NK];
             for (int i = 0; i < NK; ++i) {
@@ -508,7 +537,7 @@ _MEGA_REPLAY_STEP = """
             }
             kv0 = simd_sum(kv0);
             kv1 = simd_sum(kv1);
-            uint vbase = ((b_idx * P + t) * Hv + hv) * Dv;
+            uint vbase = ((b_idx * P + rt) * Hv + hv) * Dv;
             float d0 = (static_cast<float>(pv[vbase + dv0]) - kv0) * bt;
             float d1 = (static_cast<float>(pv[vbase + dv1]) - kv1) * bt;
             for (int i = 0; i < NK; ++i) {
@@ -523,6 +552,25 @@ _MEGA_REPLAY_STEP = """
             o1[i] = st1[i];
         }
 """
+
+_MEGA_TREE_SAVE_DECL = """float sv0[NK], sv1[NK];
+        for (int i = 0; i < NK; ++i) { sv0[i] = st0[i]; sv1[i] = st1[i]; }"""
+
+_MEGA_TREE_STEP_HEAD = """int t = dfs_node[step];
+            int op = dfs_op[step];
+            if (op & 2) {
+                for (int i = 0; i < NK; ++i) {
+                    st0[i] = sv0[i];
+                    st1[i] = sv1[i];
+                }
+            }"""
+
+_MEGA_TREE_STEP_TAIL = """if (op & 1) {
+                for (int i = 0; i < NK; ++i) {
+                    sv0[i] = st0[i];
+                    sv1[i] = st1[i];
+                }
+            }"""
 
 
 _MEGA_REPLAY_PARTS = {
@@ -553,6 +601,8 @@ def _mega_kernel(
     sigmoid_gate: bool = False,
     packed_main: bool = False,
     packed_replay: bool = False,
+    path_replay: bool = False,
+    tree_main: bool = False,
 ):
     key = (
         "mega",
@@ -561,6 +611,8 @@ def _mega_kernel(
         bool(sigmoid_gate),
         bool(packed_main),
         bool(packed_replay),
+        bool(path_replay),
+        bool(tree_main),
     )
     kernel = _KERNELS.get(key)
     if kernel is not None:
@@ -575,17 +627,47 @@ def _mega_kernel(
             inputs += ["pk", "pv", "pproj", "keep_rows"]
         else:
             inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
+        if path_replay:
+            inputs.append("keep_path")
         outputs.append("state_out")
-        body = body.replace(
-            "__MEGA_REPLAY_AB__",
-            _MEGA_REPLAY_AB_PACKED if packed_replay else _MEGA_REPLAY_AB_UNPACKED,
+        body = (
+            body.replace(
+                "__MEGA_REPLAY_RT_LANE__",
+                "int rt_lane = keep_path[b_idx * 16 + lane];"
+                if path_replay
+                else "int rt_lane = int(lane);",
+            )
+            .replace(
+                "__MEGA_REPLAY_RT_STEP__",
+                "int rt = keep_path[b_idx * 16 + t];"
+                if path_replay
+                else "int rt = t;",
+            )
+            .replace(
+                "__MEGA_REPLAY_AB__",
+                _MEGA_REPLAY_AB_PACKED if packed_replay else _MEGA_REPLAY_AB_UNPACKED,
+            )
         )
     if packed_main:
         inputs += ["q", "k", "v", "proj", "norm_w"]
     else:
         inputs += ["q", "k", "v", "a", "b", "z", "norm_w"]
+    if tree_main:
+        inputs += ["dfs_node", "dfs_op"]
     body = (
         body.replace(
+            "__TREE_SAVE_DECL__",
+            _MEGA_TREE_SAVE_DECL if tree_main else "",
+        )
+        .replace(
+            "__TREE_STEP_HEAD__",
+            _MEGA_TREE_STEP_HEAD if tree_main else "int t = step;",
+        )
+        .replace(
+            "__TREE_STEP_TAIL__",
+            _MEGA_TREE_STEP_TAIL if tree_main else "",
+        )
+        .replace(
             "__MAIN_AB__",
             _MEGA_MAIN_AB_PACKED if packed_main else _MEGA_MAIN_AB_UNPACKED,
         )
@@ -603,6 +685,8 @@ def _mega_kernel(
         + ("_sig" if sigmoid_gate else "")
         + ("_pm" if packed_main else "")
         + ("_pr" if (replay and packed_replay) else "")
+        + ("_path" if (replay and path_replay) else "")
+        + ("_tree" if tree_main else "")
         + "_eps"
         + f"{eps:.0e}".replace("-", "m")
     )
@@ -694,12 +778,18 @@ def _unpack_replay_rows(rows):
     return False, [pk, pv, pa, pb], [("P", pk.shape[1])]
 
 
-def replay_state(layer, base, rows, keep):
-    """State after the first ``keep[b]`` recorded rows of each batch row."""
+def replay_state(layer, base, rows, keep, keep_path=None):
+    """State after the ``keep[b]`` recorded rows (sequential or along ``keep_path``)."""
     packed_replay, row_inputs, row_template = _unpack_replay_rows(rows)
+    path_replay = keep_path is not None
     geo = _geometry(layer, base.shape[0])
-    (state,) = _kernel(False, True, packed_replay=packed_replay)(
-        inputs=[base, layer.A_log, layer.dt_bias, *row_inputs, keep],
+    k_inputs = [base, layer.A_log, layer.dt_bias, *row_inputs, keep]
+    if path_replay:
+        k_inputs.append(keep_path)
+    (state,) = _kernel(
+        False, True, packed_replay=packed_replay, path_replay=path_replay
+    )(
+        inputs=k_inputs,
         template=[
             ("InT", row_inputs[0].dtype),
             ("Hk", geo["Hk"]),
@@ -716,7 +806,7 @@ def replay_state(layer, base, rows, keep):
     return state
 
 
-def verify_block(layer, cache, q, k, v, a, b, z, packed_proj=None):
+def verify_block(layer, cache, q, k, v, a, b, z, packed_proj=None, tree_dfs=None):
     """Gated RMSNorm output of one verify block; records the block for commit.
 
     Returns ``(B, T, Hv * Dv)`` with its per-64 sums registered for the out
@@ -727,6 +817,9 @@ def verify_block(layer, cache, q, k, v, a, b, z, packed_proj=None):
     stacked ``QKVZBA`` projection, ``a``, ``b``, and ``z`` (plus the recorded
     replay rows) are read directly from contiguous ``proj_3d`` with zero
     split/copy launches.
+
+    When ``tree_dfs=(dfs_node, dfs_op)`` is provided (``B = 1``, ``T <= 16``),
+    runs the 1-checkpoint caterpillar DFS recurrence in registers.
     """
     batch, length = q.shape[:2]
     geo = _geometry(layer, batch)
@@ -747,18 +840,32 @@ def verify_block(layer, cache, q, k, v, a, b, z, packed_proj=None):
     output_shapes = [(batch, length, geo["Hv"], geo["Dv"])]
     output_dtypes = [q.dtype]
     packed_replay = False
+    path_replay = False
     if replay:
-        _, base, prev_rows, keep = pending
+        if len(pending) == 5:
+            _, base, prev_rows, keep, keep_path = pending
+            path_replay = True
+        else:
+            _, base, prev_rows, keep = pending
+            keep_path = None
         packed_replay, row_inputs, row_template = _unpack_replay_rows(prev_rows)
         inputs = [base, layer.A_log, layer.dt_bias, *row_inputs, keep]
+        if path_replay:
+            inputs.append(keep_path)
         template.extend(row_template)
         output_shapes.append(base.shape)
         output_dtypes.append(mx.float32)
     sigmoid_gate = _is_sigmoid_norm(layer.norm)
+    tree_main = tree_dfs is not None and batch == 1 and length <= 16
     if (
         length <= 16
-        and get_apple_gpu_generation() >= 17
-        and batch * geo["Hv"] >= _MEGA_HEADS_PER_CORE * gpu_cores()
+        and (
+            tree_main
+            or (
+                get_apple_gpu_generation() >= 17
+                and batch * geo["Hv"] >= _MEGA_HEADS_PER_CORE * gpu_cores()
+            )
+        )
     ):
         width = geo["Hv"] * geo["Dv"]
         if packed_proj is not None:
@@ -780,12 +887,20 @@ def verify_block(layer, cache, q, k, v, a, b, z, packed_proj=None):
             mega_template = template
             rec_rows = (k, v, a, b)
             packed_main = False
+        if tree_main:
+            dfs_node, dfs_op = tree_dfs
+            mega_inputs = mega_inputs + [
+                dfs_node.astype(mx.int32),
+                dfs_op.astype(mx.int32),
+            ]
         out, sums, *final = _mega_kernel(
             replay,
             layer.norm.eps,
             sigmoid_gate=sigmoid_gate,
             packed_main=packed_main,
             packed_replay=packed_replay,
+            path_replay=path_replay,
+            tree_main=tree_main,
         )(
             inputs=mega_inputs,
             template=mega_template,
@@ -810,7 +925,9 @@ def verify_block(layer, cache, q, k, v, a, b, z, packed_proj=None):
         b = b.reshape(batch, length, geo["Hv"])
         z = z.reshape(batch, length, geo["Hv"], geo["Dv"])
     inputs += [q, k, v, a, b]
-    outs = _kernel(True, replay, packed_replay=packed_replay)(
+    outs = _kernel(
+        True, replay, packed_replay=packed_replay, path_replay=path_replay
+    )(
         inputs=inputs,
         template=template,
         grid=geo["grid"],
@@ -837,6 +954,7 @@ def verify_block(layer, cache, q, k, v, a, b, z, packed_proj=None):
 
 
 _KEEP_ARRAYS: dict[tuple[int, ...], mx.array] = {}
+_PATH_ARRAYS: dict[tuple[int, ...], mx.array] = {}
 
 
 def _keep_array(lengths: tuple[int, ...]) -> mx.array:
@@ -845,6 +963,16 @@ def _keep_array(lengths: tuple[int, ...]) -> mx.array:
         arr = mx.array(lengths, dtype=mx.int32)
         if len(_KEEP_ARRAYS) < 256:
             _KEEP_ARRAYS[lengths] = arr
+    return arr
+
+
+def _path_array(path: tuple[int, ...]) -> mx.array:
+    arr = _PATH_ARRAYS.get(path)
+    if arr is None:
+        padded = list(path) + [0] * (16 - len(path))
+        arr = mx.array([padded[:16]], dtype=mx.int32)
+        if len(_PATH_ARRAYS) < 512:
+            _PATH_ARRAYS[path] = arr
     return arr
 
 
@@ -918,6 +1046,69 @@ def _commit_replay(cache, index, record, lengths):
     pending = getattr(cache, "_omlx_gdn_pending", None)
     if pending is not None and pending[1] is start:
         cache._omlx_gdn_pending = (state, start, rows, keep)
+
+
+def _commit_window_path(cache, index, record, path: tuple[int, ...]):
+    _, previous, rows, width, _ = record
+    keep = len(path)
+    if keep == 0:
+        cache[index] = previous
+        return
+    if keep >= width:
+        sel = mx.array(list(path[-width:]), dtype=mx.int32)
+        cache[index] = mx.take(rows, sel, axis=1)
+    else:
+        sel = mx.array(list(path), dtype=mx.int32)
+        kept = mx.take(rows, sel, axis=1)
+        cache[index] = mx.concatenate([previous[:, keep:], kept], axis=1)
+
+
+def _commit_replay_path(cache, index, record, path: tuple[int, ...]):
+    _, start, rows, length, layer, final = record
+    keep_n = len(path)
+    if keep_n == 0:
+        cache[index] = start
+        return
+    if path == tuple(range(keep_n)):
+        _commit_replay(cache, index, record, [keep_n])
+        return
+    keep = _keep_array((keep_n,))
+    keep_path = _path_array(path)
+    state = replay_state(layer, start, rows, keep, keep_path=keep_path)
+    cache[index] = state
+    pending = getattr(cache, "_omlx_gdn_pending", None)
+    if pending is not None and pending[1] is start:
+        cache._omlx_gdn_pending = (state, start, rows, keep, keep_path)
+
+
+def commit_tree_path(cache, path: list[int] | tuple[int, ...]) -> None:
+    """Commit an ``ArraysCache`` speculative transaction along arbitrary node indices ``path``."""
+    path_t = tuple(int(v) for v in path)
+    keep_n = len(path_t)
+    if path_t == tuple(range(keep_n)):
+        cache.commit_speculation(keep_n)
+        return
+    transaction = getattr(cache, "_speculation", None)
+    if transaction is None:
+        return
+    custom = {
+        index: record
+        for index, record in transaction["records"].items()
+        if record[0] in ("replay", "window_pair")
+    }
+    if not custom:
+        cache.commit_speculation(keep_n)
+        return
+    # Let stock commit validate & tear down the transaction without touching custom slots.
+    for index in custom:
+        del transaction["records"][index]
+        cache.cache[index] = transaction["initial_state"][index]
+    cache.commit_speculation(keep_n)
+    for index, record in custom.items():
+        if record[0] == "replay":
+            _commit_replay_path(cache, index, record, path_t)
+        else:
+            _commit_window_path(cache, index, record, path_t)
 
 
 def deferred_states_ready(cache, index, length) -> bool:

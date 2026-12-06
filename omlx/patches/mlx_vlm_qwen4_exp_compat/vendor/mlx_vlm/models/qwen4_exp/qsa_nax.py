@@ -821,6 +821,130 @@ def sparse_gqa_attention(
     return out
 
 
+def _make_tree_attn_source(src: str) -> str:
+    old_p = "const int p = q_offset + tq;"
+    new_p = (
+        "const int p = q_offset + node_depth[tq];\n"
+        "    const int past_complete = q_offset >> 2;"
+    )
+    old_krow = "krow[r] = uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1));"
+    new_krow = (
+        "const int blk_r = nrow_b[r];\n"
+        "        krow[r] = (blk_r < past_complete)\n"
+        "            ? uint(blk_r * 4 + (fm & 3))\n"
+        "            : uint(local_krow[tq * 12 + min((blk_r - past_complete) * 4 + (fm & 3), 11)]);"
+    )
+    assert old_p in src and old_krow in src
+    return src.replace(old_p, new_p, 1).replace(old_krow, new_krow, 1)
+
+
+@functools.lru_cache(maxsize=None)
+def _attn_tree_splitk_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_qwen4_qsa_nax_tree_splitk_attention",
+        input_names=["q", "k", "v", "sel", "node_depth", "local_krow", "params", "scale"],
+        output_names=["o_part", "lse"],
+        source=_make_tree_attn_source(_ATTN_SPLITK_SOURCE),
+        header=_ATTN_HEADER,
+        ensure_row_contiguous=False,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _attn_tree_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_qwen4_qsa_nax_tree_query_attention",
+        input_names=["q", "k", "v", "sel", "node_depth", "local_krow", "params", "scale"],
+        output_names=["out"],
+        source=_make_tree_attn_source(_ATTN_SOURCE),
+        header=_ATTN_HEADER,
+        ensure_row_contiguous=False,
+    )
+
+
+def sparse_gqa_attention_tree(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    selected_blocks: mx.array,
+    node_depth: mx.array,
+    local_krow: mx.array,
+    *,
+    q_offset: int,
+    scale: float | None = None,
+    splits: int | None = None,
+    gate_q: mx.array | None = None,
+) -> mx.array:
+    """Tree-aware NAX QSA sparse GQA attention for ``queries`` [1, H, Lq, 256].
+
+    Blocks ``< q_offset // 4`` index the shared committed KV prefix directly;
+    blocks ``>= q_offset // 4`` and the tail read per-node physical rows from
+    ``local_krow`` ``[Lq, 12]`` along each node's ancestor path.
+    """
+    lq = queries.shape[2]
+    kl = keys.shape[2]
+    heads = queries.shape[1]
+    kvh = keys.shape[1]
+    gqa = heads // kvh
+    if scale is None:
+        scale = HEAD_DIM**-0.5
+    sel = selected_blocks.reshape(lq, TOPK)
+    if sel.dtype != mx.int32:
+        sel = sel.astype(mx.int32)
+    sel = mx.contiguous(sel)
+    nd = mx.contiguous(node_depth.astype(mx.int32).reshape(lq))
+    lk = mx.contiguous(local_krow.astype(mx.int32).reshape(lq, 12))
+    pt, terms = _PV_MODES[PV_MODE]
+    params = mx.array([q_offset, kl], dtype=mx.int32)
+    scale_arr = _scale_array(float(scale))
+    sp = _default_splits(lq * kvh) if splits is None else int(splits)
+    if sp > 1:
+        o_part, lse = _attn_tree_splitk_kernel()(
+            inputs=[queries, keys, values, sel, nd, lk, params, scale_arr],
+            template=[
+                ("GQA", gqa),
+                ("TOPK", TOPK),
+                ("PT", pt),
+                ("PV_TERMS", terms),
+                ("SP", sp),
+            ],
+            grid=(lq * 64, kvh, sp),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(lq * heads, sp, HEAD_DIM), (lq * heads, sp)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        has_gate = gate_q is not None
+        gate_in = mx.contiguous(gate_q) if has_gate else scale_arr
+        (out,) = _attn_splitk_combine_kernel()(
+            inputs=[o_part, lse, gate_in],
+            template=[("SP", sp), ("HAS_GATE", 1 if has_gate else 0)],
+            grid=(HEAD_DIM, lq * heads, 1),
+            threadgroup=(HEAD_DIM, 1, 1),
+            output_shapes=[(1, lq, heads, HEAD_DIM)],
+            output_dtypes=[queries.dtype],
+        )
+        return out
+    (out,) = _attn_tree_kernel()(
+        inputs=[queries, keys, values, sel, nd, lk, params, scale_arr],
+        template=[
+            ("GQA", gqa),
+            ("TOPK", TOPK),
+            ("PT", pt),
+            ("PV_TERMS", terms),
+        ],
+        grid=(lq * 64, kvh, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(1, lq, heads, HEAD_DIM)],
+        output_dtypes=[queries.dtype],
+    )
+    if gate_q is not None:
+        gate = mx.sigmoid(
+            gate_q.reshape(1, lq, heads, 2, HEAD_DIM)[:, :, :, 1, :]
+        )
+        out = out * gate
+    return out
+
+
 _ATTN_BATCHED_SOURCE = r"""
     // Batched NAX QSA main attention. Grid: (query, KV head, batch); 2 simdgroups.
     // Row (b, tq) attends its own top-512 four-token blocks + 0..3 causal tail tokens

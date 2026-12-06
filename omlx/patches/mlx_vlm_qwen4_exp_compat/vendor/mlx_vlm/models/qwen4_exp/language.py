@@ -31,7 +31,7 @@ from omlx.memory_monitor import (
 
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
-from omlx.patches import qwen35_deferred_realign
+from omlx.patches import qwen35_deferred_realign, qwen35_gdn_verify_fused, qwen4_tree_verify
 from omlx.patches.vlm_batch_kv_capacity import _early_growth, _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_quantized_weights, stacked_weights
@@ -70,10 +70,12 @@ from .qsa_fast import (
     decode_block_selection_mask,
     decode_block_selection_masks_rows,
     decode_block_selection_scores_blocks,
+    decode_block_selection_scores_blocks_tree,
     decode_block_selection_scores_masks,
     masked_decode_sdpa,
     masked_decode_sdpa_rows,
     nax_sparse_gqa_verify,
+    nax_sparse_gqa_verify_tree,
     pool_completed_index_keys,
 )
 from . import attn_fused, hc_fused, qsa_nax
@@ -3010,57 +3012,132 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         index_queries = indexer.q_layernorm(
             projected[:, :, : indexer.n_heads]
         ).transpose(0, 2, 1, 3)
-        cache.update_indexer(
-            projected[:, :, indexer.n_heads :].squeeze(2), index_positions
-        )
         index_queries = indexer._apply_rope(index_queries, index_positions)
-        raw_pooled_keys = cache.pooled_indexer_keys(
-            indexer.compress_ratio,
-            indexer.k_layernorm,
-            indexer._apply_rope,
-            cache_tag=indexer,
+        active_tree = qwen4_tree_verify.get_active_tree()
+        use_tree = (
+            active_tree is not None
+            and batch == 1
+            and length == active_tree.num_nodes
         )
+        if use_tree:
+            # Pool ONLY committed blocks 0..past_complete-1 BEFORE appending tree
+            # raw index keys so the cached pooled bank never mixes sibling branches.
+            raw_pooled_keys = cache.pooled_indexer_keys(
+                indexer.compress_ratio,
+                indexer.k_layernorm,
+                indexer._apply_rope,
+                cache_tag=indexer,
+            )
+            ratio = indexer.compress_ratio
+            past_complete = past_len // ratio
+            past_rem = past_len - past_complete * ratio
+            new_raw_ik = projected[:, :, indexer.n_heads :].squeeze(2)
+            if past_rem > 0:
+                local_raw = mx.concatenate(
+                    [cache._index_keys[:, past_complete * ratio : past_len], new_raw_ik],
+                    axis=1,
+                )
+            else:
+                local_raw = new_raw_ik
+            cache.update_indexer(new_raw_ik, index_positions)
+            local_krow, local_rel_idx = active_tree.qsa_local_tables(past_len)
+            gathered = mx.take(
+                local_raw[0], local_rel_idx.reshape(-1), axis=0
+            ).reshape(length, 2, ratio, indexer.head_dim)
+            pooled_loc = mx.mean(gathered.astype(mx.float32), axis=2).astype(
+                new_raw_ik.dtype
+            )
+            pooled_loc = indexer.k_layernorm(pooled_loc)
+            loc_pos = mx.tile(
+                mx.array(
+                    [past_complete * ratio, (past_complete + 1) * ratio],
+                    dtype=mx.int32,
+                ),
+                (length,),
+            )
+            loc_pos_3d = mx.broadcast_to(loc_pos[None, None], (3, 1, length * 2))
+            pooled_loc = indexer._apply_rope(
+                pooled_loc.reshape(1, 1, length * 2, indexer.head_dim),
+                loc_pos_3d,
+            ).reshape(length, 2, indexer.head_dim)
+            selected_blocks = decode_block_selection_scores_blocks_tree(
+                index_queries,
+                raw_pooled_keys,
+                pooled_loc,
+                active_tree.depth,
+                head_dim=indexer.head_dim,
+                past_len=past_len,
+                compress_ratio=ratio,
+                block_topk=indexer.block_topk,
+            )
+            output = (
+                nax_sparse_gqa_verify_tree(
+                    queries,
+                    keys[..., :n_last, :],
+                    values[..., :n_last, :],
+                    selected_blocks,
+                    active_tree.depth,
+                    local_krow,
+                    q_offset=past_len,
+                    scale=self.scale,
+                    gate_q=gate_q,
+                )
+                if selected_blocks is not None
+                else None
+            )
+            if output is None:
+                raise RuntimeError("Qwen4 tree sparse QSA verify kernel unavailable")
+        else:
+            cache.update_indexer(
+                projected[:, :, indexer.n_heads :].squeeze(2), index_positions
+            )
+            raw_pooled_keys = cache.pooled_indexer_keys(
+                indexer.compress_ratio,
+                indexer.k_layernorm,
+                indexer._apply_rope,
+                cache_tag=indexer,
+            )
 
-        selected_blocks = decode_block_selection_scores_blocks(
-            index_queries,
-            raw_pooled_keys,
-            head_dim=indexer.head_dim,
-            past_len=past_len,
-            compress_ratio=indexer.compress_ratio,
-            block_topk=indexer.block_topk,
-        )
-        if selected_blocks is None:
-            max_blocks = n_last // indexer.compress_ratio
-            pooled_keys = mx.expand_dims(
-                raw_pooled_keys[:, :max_blocks], axis=1
-            ).astype(mx.float32)
-            scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
-                0, 1, 3, 2
+            selected_blocks = decode_block_selection_scores_blocks(
+                index_queries,
+                raw_pooled_keys,
+                head_dim=indexer.head_dim,
+                past_len=past_len,
+                compress_ratio=indexer.compress_ratio,
+                block_topk=indexer.block_topk,
             )
-            scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(
-                indexer.head_dim
-            )
-            complete = (
-                past_len + mx.arange(1, length + 1, dtype=mx.int32)
-            ) // indexer.compress_ratio
-            valid = mx.arange(max_blocks, dtype=mx.int32)[None, :] < complete[:, None]
-            scores = mx.where(valid[None], scores, -mx.inf)
-            selected_blocks = mx.sort(
-                mx.argpartition(scores, kth=-indexer.block_topk, axis=-1)[
-                    ..., -indexer.block_topk :
-                ].astype(mx.int32),
-                axis=-1,
-            )
+            if selected_blocks is None:
+                max_blocks = n_last // indexer.compress_ratio
+                pooled_keys = mx.expand_dims(
+                    raw_pooled_keys[:, :max_blocks], axis=1
+                ).astype(mx.float32)
+                scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
+                    0, 1, 3, 2
+                )
+                scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(
+                    indexer.head_dim
+                )
+                complete = (
+                    past_len + mx.arange(1, length + 1, dtype=mx.int32)
+                ) // indexer.compress_ratio
+                valid = mx.arange(max_blocks, dtype=mx.int32)[None, :] < complete[:, None]
+                scores = mx.where(valid[None], scores, -mx.inf)
+                selected_blocks = mx.sort(
+                    mx.argpartition(scores, kth=-indexer.block_topk, axis=-1)[
+                        ..., -indexer.block_topk :
+                    ].astype(mx.int32),
+                    axis=-1,
+                )
 
-        output = nax_sparse_gqa_verify(
-            queries,
-            keys[..., :n_last, :],
-            values[..., :n_last, :],
-            selected_blocks,
-            q_offset=past_len,
-            scale=self.scale,
-            gate_q=gate_q,
-        )
+            output = nax_sparse_gqa_verify(
+                queries,
+                keys[..., :n_last, :],
+                values[..., :n_last, :],
+                selected_blocks,
+                q_offset=past_len,
+                scale=self.scale,
+                gate_q=gate_q,
+            )
         if output is None:
             # Defensive fallback (cache already updated): attend selected blocks + causal tail directly.
             ratio = indexer.compress_ratio
@@ -3195,16 +3272,22 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
             gate = mx.sigmoid(gate)
 
-        attn_out = q35_language._qwen3_5_left_padded_attention(
-            queries,
-            keys,
-            values,
-            cache=cache,
-            scale=self.scale,
-            mask="causal",
-        )
-        if attn_out is None:
-            attn_out = q35_language.scaled_dot_product_attention(
+        active_tree = qwen4_tree_verify.get_active_tree()
+        if (
+            active_tree is not None
+            and batch == 1
+            and length == active_tree.num_nodes
+        ):
+            tree_mask = active_tree.dense_attn_mask(past_len, dtype=queries.dtype)
+            attn_out = mx.fast.scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                scale=self.scale,
+                mask=tree_mask,
+            )
+        else:
+            attn_out = q35_language._qwen3_5_left_padded_attention(
                 queries,
                 keys,
                 values,
@@ -3212,6 +3295,15 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 scale=self.scale,
                 mask="causal",
             )
+            if attn_out is None:
+                attn_out = q35_language.scaled_dot_product_attention(
+                    queries,
+                    keys,
+                    values,
+                    cache=cache,
+                    scale=self.scale,
+                    mask="causal",
+                )
         output = attn_out.transpose(0, 2, 1, 3).reshape(batch, length, -1) * gate
         return _VERIFIER._linear(self.o_proj, output)
 
@@ -6085,7 +6177,40 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 history[:, -self.context_len :].copy(),
             )
             cache._qwen4_ple_last_host = (prev, tokens)
-        indices = self._host_ngram_indices(history, tokens.shape[1])
+        active_tree = qwen4_tree_verify.get_active_tree()
+        if (
+            active_tree is not None
+            and tokens.shape == (1, active_tree.num_nodes)
+            and self.ngram_size == 3
+        ):
+            gdn_anc = active_tree.host_gdn_anc()  # (M, 3): cols 1, 2 are anc2, anc1
+            m = active_tree.num_nodes
+            eos = int(self.eos_token_id)
+            t0 = tokens[0]
+            a1 = gdn_anc[:, 2]
+            a2 = gdn_anc[:, 1]
+            t1 = np.where(a1 < 0, prev[0, np.clip(2 + a1, 0, 1)], t0[np.maximum(a1, 0)])
+            t2 = np.where(a2 < 0, prev[0, np.clip(2 + a2, 0, 1)], t0[np.maximum(a2, 0)])
+            # Exact _host_shift_right_ignore_eos semantics: if anc1 == eos, anc2 resets to eos.
+            t2 = np.where(t1 == eos, eos, t2)
+            shifted_tokens = [t0[None], t1[None], t2[None]]
+            multipliers, sizes, offsets = self._host_hash
+            blocks = []
+            for ngram in range(2, self.ngram_size + 1):
+                start = (ngram - 2) * self.heads_per_ngram
+                end = start + self.heads_per_ngram
+                mixed_ids = shifted_tokens[0] * multipliers[0]
+                for position in range(1, ngram):
+                    mixed_ids = np.bitwise_xor(
+                        mixed_ids, shifted_tokens[position] * multipliers[position]
+                    )
+                blocks.append(
+                    mixed_ids[..., None] % sizes[None, None, start:end]
+                    + offsets[None, None, start:end]
+                )
+            indices = np.concatenate(blocks, axis=-1)
+        else:
+            indices = self._host_ngram_indices(history, tokens.shape[1])
         embeddings = self.ngram_embedding.gather_host(indices.reshape(-1), indices.shape)
         return embeddings.reshape(*embeddings.shape[:-2], -1)
 
@@ -6108,7 +6233,46 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if cache is not None:
             cache.update_window(3, token_history, self.context_len)
 
-        ngram_ids = self._ngram_indices(token_history, input_ids.shape[1])
+        active_tree = qwen4_tree_verify.get_active_tree()
+        if (
+            active_tree is not None
+            and input_ids.shape == (1, active_tree.num_nodes)
+            and self.ngram_size == 3
+        ):
+            eos = mx.array(self.eos_token_id, dtype=mx.int64)
+            gdn_anc = active_tree.gdn_anc.astype(mx.int32)
+            t0 = input_ids[0]
+            a1 = gdn_anc[:, 2]
+            a2 = gdn_anc[:, 1]
+            t1 = mx.where(
+                a1 < 0,
+                previous_context[0][mx.clip(2 + a1, 0, 1)],
+                t0[mx.maximum(a1, 0)],
+            )
+            t2 = mx.where(
+                a2 < 0,
+                previous_context[0][mx.clip(2 + a2, 0, 1)],
+                t0[mx.maximum(a2, 0)],
+            )
+            t2 = mx.where(t1 == eos, eos, t2)
+            shifted_tokens = [t0[None], t1[None], t2[None]]
+            blocks = []
+            for ngram in range(2, self.ngram_size + 1):
+                start = (ngram - 2) * self.heads_per_ngram
+                end = start + self.heads_per_ngram
+                mixed_ids = shifted_tokens[0] * self.layer_multipliers[0]
+                for position in range(1, ngram):
+                    mixed_ids = mx.bitwise_xor(
+                        mixed_ids,
+                        shifted_tokens[position] * self.layer_multipliers[position],
+                    )
+                sizes = self.ngram_heads_vocab_sizes[start:end]
+                offsets = self.ngram_heads_offsets[start:end]
+                ngram_ids = mixed_ids[..., None] % sizes[None, None]
+                blocks.append(ngram_ids + offsets[None, None])
+            ngram_ids = mx.concatenate(blocks, axis=-1)
+        else:
+            ngram_ids = self._ngram_indices(token_history, input_ids.shape[1])
         if type(self.ngram_embedding) is ShardedEmbedding:
             embeddings = self.ngram_embedding(ngram_ids, self._head_row_ranges)
         else:
@@ -6205,6 +6369,54 @@ def _depthwise_conv1d(conv: nn.Conv1d, x: mx.array) -> mx.array:
         return conv(x)
 
 
+_DEPTHWISE_CONV_TREE_SOURCE = r"""
+    const uint c = thread_position_in_grid.x;
+    const uint t = thread_position_in_grid.y;
+    if (c >= C) return;
+    float acc = 0.0f;
+    for (int i = 0; i < K; ++i) {
+        const int anc = ple_anc[t * K + i];
+        const T xv = (anc < 0)
+            ? state[(size_t)(STATE_LEN + anc) * C + c]
+            : x[(size_t)anc * C + c];
+        acc += static_cast<float>(xv) * static_cast<float>(w[c * K + i]);
+    }
+    y[(size_t)t * C + c] = static_cast<T>(acc);
+"""
+_DEPTHWISE_CONV_TREE_KERNEL = None
+
+
+def _depthwise_conv1d_tree(
+    conv: nn.Conv1d, state: mx.array, x: mx.array, ple_anc: mx.array
+) -> mx.array:
+    """Tree-aware dilated depthwise Conv1d matching ``_depthwise_conv1d`` bit-for-bit."""
+    global _DEPTHWISE_CONV_TREE_KERNEL
+    if _DEPTHWISE_CONV_TREE_KERNEL is None:
+        _DEPTHWISE_CONV_TREE_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_depthwise_conv1d_tree",
+            input_names=["state", "x", "w", "ple_anc"],
+            output_names=["y"],
+            source=_DEPTHWISE_CONV_TREE_SOURCE,
+        )
+    out_rows = int(x.shape[1])
+    channels = int(x.shape[2])
+    state_len = int(state.shape[1])
+    taps = int(conv.weight.shape[1])
+    return _DEPTHWISE_CONV_TREE_KERNEL(
+        inputs=[state, x, conv.weight, ple_anc.astype(mx.int32)],
+        template=[
+            ("T", x.dtype),
+            ("C", channels),
+            ("K", taps),
+            ("STATE_LEN", state_len),
+        ],
+        grid=(channels, out_rows, 1),
+        threadgroup=(min(256, channels), 1, 1),
+        output_shapes=[(1, out_rows, channels)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
 class Qwen4ExpPLELayer(nn.Module):
     def __init__(self, config: TextConfig, layer_idx: int, ple_layer_index: int):
         super().__init__()
@@ -6255,6 +6467,17 @@ class Qwen4ExpPLELayer(nn.Module):
             state = mx.zeros(
                 (batch, self.short_conv_state_len, x.shape[-1]), dtype=x.dtype
             )
+        active_tree = qwen4_tree_verify.get_active_tree()
+        if (
+            active_tree is not None
+            and batch == 1
+            and x.shape[1] == active_tree.num_nodes
+            and mx.default_device() == mx.gpu
+        ):
+            conv_out = _depthwise_conv1d_tree(
+                self.conv1d, state, x, active_tree.ple_anc
+            )
+            return nn.silu(conv_out), state
         conv_input = mx.concatenate([state, x], axis=1)
         if cache is not None:
             cache.update_window(2, conv_input, self.short_conv_state_len)
@@ -6476,11 +6699,35 @@ class Qwen4ExpModel(nn.Module):
             and hidden_states.shape[0] * hidden_states.shape[1]
             <= _EAGER_DISPATCH_MAX_ROWS
         )
+        active_tree = qwen4_tree_verify.get_active_tree()
+        if (
+            active_tree is not None
+            and inputs is not None
+            and tuple(inputs.shape) == (1, active_tree.num_nodes)
+            and cache[self.fa_idx] is not None
+            and isinstance(getattr(cache[self.fa_idx], "offset", None), int)
+        ):
+            if position_ids is None:
+                _, position_ids = active_tree.rope_position_ids(
+                    int(cache[self.fa_idx].offset)
+                )
+            else:
+                depth_b = active_tree.depth.astype(position_ids.dtype)
+                if position_ids.ndim == 3:
+                    position_ids = mx.contiguous(
+                        position_ids[:, :, :1] + depth_b[None, None, :]
+                    )
+                else:
+                    position_ids = mx.contiguous(
+                        position_ids[:, :1] + depth_b[None, :]
+                    )
         if inputs is not None:
             for index in self._ple_layer_ids:
                 self.layers[index]["ple"].ple_embedding.schedule_host_inputs(
                     inputs, cache[index]
                 )
+            if active_tree is not None and self._ple_layer_ids:
+                mx.async_eval(active_tree.gdn_anc)
         write = None
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
@@ -6964,5 +7211,90 @@ class LanguageModel(Qwen3_5LanguageModel):
             for cache, snapshot in pending:
                 self._restore_ple_state(cache, snapshot, accepted_values)
             return result
+        finally:
+            self._discard_ple_snapshots(caches)
+
+    @staticmethod
+    def _restore_ple_state_path(cache, snapshot, win_path: list[int]):
+        keep = len(win_path)
+        path_arr = mx.array(win_path, dtype=mx.int32)
+        history_len = snapshot.history.shape[1]
+        picked_ids = mx.take(snapshot.input_ids, path_arr, axis=1)
+        if keep >= history_len:
+            cache[3] = mx.contiguous(picked_ids[:, -history_len:])
+        else:
+            cache[3] = mx.contiguous(
+                mx.concatenate([snapshot.history[:, keep:], picked_ids], axis=1)
+            )
+        if snapshot.host_history is not None and snapshot.host_input_ids is not None:
+            picked_host = snapshot.host_input_ids[:, win_path]
+            if keep >= history_len:
+                host_rows = picked_host[:, -history_len:].copy()
+            else:
+                host_rows = np.concatenate(
+                    [snapshot.host_history[:, keep:], picked_host], axis=1
+                ).copy()
+            cache._qwen4_ple_host_hist = (cache[3], host_rows)
+
+        state_len = snapshot.conv_state.shape[1]
+        if state_len:
+            picked_conv = mx.take(snapshot.conv_inputs, path_arr, axis=1)
+            if keep >= state_len:
+                cache[2] = mx.contiguous(picked_conv[:, -state_len:])
+            else:
+                cache[2] = mx.contiguous(
+                    mx.concatenate([snapshot.conv_state[:, keep:], picked_conv], axis=1)
+                )
+
+    def rollback_speculative_tree_cache(self, caches, gdn_states, win_path, block_size):
+        """Commit a singleton tree verify along arbitrary node indices ``win_path``."""
+        path = [int(v) for v in win_path]
+        keep = len(path)
+        if keep < 1 or keep > block_size:
+            raise ValueError(f"Invalid tree commit path length {keep} (block_size={block_size})")
+        if path == list(range(keep)):
+            return self.rollback_speculative_cache(caches, gdn_states, keep - 1, block_size)
+
+        pending_ple = []
+        try:
+            for cache in caches:
+                snapshot = getattr(cache, "_qwen4_exp_ple_speculative_state", None)
+                if snapshot is not None:
+                    pending_ple.append((cache, snapshot))
+
+            path_arr = mx.array(path, dtype=mx.int32)
+            # 1. Commit all 30 GDN ArraysCache layers along `path`.
+            if gdn_states is not None:
+                for cache, _gen in gdn_states._entries:
+                    qwen35_gdn_verify_fused.commit_tree_path(cache, path)
+                # 2. Compact all 10 QSAKVCache layers onto `past_len .. past_len + keep - 1`.
+                for cache in gdn_states.caches:
+                    if type(cache) is QSAKVCache:
+                        pos_info = gdn_states._positions.get(id(cache))
+                        past_len = int(pos_info[2]) if pos_info is not None else int(cache.offset) - block_size
+                        src_idx = past_len + path_arr
+                        end = past_len + keep
+                        if cache.keys is not None:
+                            cache.keys[:, :, past_len:end, :] = mx.take(cache.keys, src_idx, axis=2)
+                            cache.values[:, :, past_len:end, :] = mx.take(cache.values, src_idx, axis=2)
+                        cache.offset = end
+                        if cache._index_keys is not None:
+                            cache._index_keys[:, past_len:end, :] = mx.take(
+                                cache._index_keys, src_idx, axis=1
+                            )
+                            cache._index_position_ids[..., past_len:end] = mx.take(
+                                cache._index_position_ids, src_idx, axis=-1
+                            )
+                            cache._index_offset = end
+                            cache._pooled_index_offset = min(
+                                int(getattr(cache, "_pooled_index_offset", 0)),
+                                past_len // 4,
+                            )
+                gdn_states._active = False
+
+            # 3. Restore PLE layer state along `path`.
+            for cache, snapshot in pending_ple:
+                self._restore_ple_state_path(cache, snapshot, path)
+            return None
         finally:
             self._discard_ple_snapshots(caches)

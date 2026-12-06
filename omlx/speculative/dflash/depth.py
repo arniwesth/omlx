@@ -167,7 +167,9 @@ class DraftDepthController:
     def t(self) -> dict:
         return dict(self.table.costs)
 
-    def note_block(self, state, k: int, accepted, emitted: int) -> None:
+    def note_block(
+        self, state, k: int, accepted, emitted: int, *, leaf_accept: bool = False
+    ) -> None:
         """Label the verified rows and the first unverified one."""
         self.context += 1 + (int(k) if accepted is None else accepted)
         self.table = self.stats.table(self.context)
@@ -176,14 +178,23 @@ class DraftDepthController:
         if drafts is not None and accepted is not None:
             tokens = drafts.tolist()
             k = min(int(k), len(tokens))
-            for j in range(min(k, accepted + 1, self.max_depth)):
+            # A branching tree that accepted all the way to a leaf had no draft at depth
+            # `accepted`: label accepted depths 0..accepted-1 without recording a fake miss.
+            label_end = (
+                min(k, accepted, self.max_depth)
+                if leaf_accept
+                else min(k, accepted + 1, self.max_depth)
+            )
+            for j in range(label_end):
                 self._label(j, j < accepted)
-            if accepted == k < len(tokens):
+            if not leaf_accept and accepted == k < len(tokens):
                 full = tokens[k] == emitted
                 if k < self.max_depth:
                     self._label(k, full)
-        self.after_full = full
-        self._rejecting = accepted is not None and accepted < int(k)
+        self.after_full = full or bool(leaf_accept)
+        self._rejecting = (
+            not leaf_accept and accepted is not None and accepted < int(k)
+        )
 
     def _label(self, position: int, accepted: bool) -> None:
         own = self._own.setdefault((self.after_full, position), [0.0, 0.0])
@@ -196,7 +207,14 @@ class DraftDepthController:
         accepted, seen = self._own.get((self.after_full, position), (0.0, 0.0))
         return (accepted + self.REQUEST_PRIOR * shared) / (seen + self.REQUEST_PRIOR)
 
-    def observe(self, used: int, accepted: int, cycle_ms: float, time_sample: bool = True) -> None:
+    def observe(
+        self,
+        used: int,
+        accepted: int,
+        cycle_ms: float,
+        time_sample: bool = True,
+        leaf_accept: bool = False,
+    ) -> None:
         self.cycles += 1
         used = max(0, min(int(used), self.max_depth))
         if time_sample:
