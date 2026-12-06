@@ -444,19 +444,70 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 ]
             )
         else:
-            lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
-            host_arr = mx.stack(
-                [
-                    bg._verify_stochastic(
-                        samplers[index],
-                        lps[index],
-                        state.drafts,
-                        state.draft_accept_lps,
-                        allow_nucleus=not can_batch_predraft,
-                    )
-                    for index, (_, _, state) in enumerate(rows)
-                ]
+            vocab = int(logits.shape[-1])
+            all_nucleus = all(
+                bg._nucleus_verify_eligible(s, vocab) for s in samplers
             )
+            if all_nucleus:
+                lps = None
+                # When all rows share sampling parameters, run top-k + logsumexp
+                # across the entire batch in one 2D kernel launch.
+                keys = [getattr(s, "_mtp_batch_sampling_key", None) for s in samplers]
+                if keys[0] is not None and all(k == keys[0] for k in keys):
+                    flat_rows = logits.reshape(-1, vocab)
+                    all_ids, all_logp, _ = bg._nucleus_support(
+                        samplers[0], flat_rows, raw_logits=True
+                    )
+                    stride = depth + 1
+                    all_ids = all_ids.reshape(len(rows), stride, -1)
+                    all_logp = all_logp.reshape(len(rows), stride, -1)
+                    # Sorted descending: last candidate survives iff vals[-1] >= cutoff.
+                    exact_all = mx.all(all_logp[:, :, -1] == -float("inf"), axis=1)
+                    host_arr = mx.stack(
+                        [
+                            mx.concatenate(
+                                [
+                                    bg._verify_on_support(
+                                        all_ids[index],
+                                        all_logp[index],
+                                        state.drafts,
+                                        state.draft_accept_lps,
+                                    ),
+                                    exact_all[index : index + 1].astype(mx.int32),
+                                ]
+                            )
+                            for index, (_, _, state) in enumerate(rows)
+                        ]
+                    )
+                else:
+                    host_arr = mx.stack(
+                        [
+                            bg._verify_stochastic(
+                                samplers[index],
+                                None,
+                                state.drafts,
+                                state.draft_accept_lps,
+                                allow_nucleus=True,
+                                raw_logits=logits[index],
+                            )
+                            for index, (_, _, state) in enumerate(rows)
+                        ]
+                    )
+            else:
+                lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
+                host_arr = mx.stack(
+                    [
+                        bg._verify_stochastic(
+                            samplers[index],
+                            lps[index],
+                            state.drafts,
+                            state.draft_accept_lps,
+                            allow_nucleus=True,
+                            raw_logits=logits[index],
+                        )
+                        for index, (_, _, state) in enumerate(rows)
+                    ]
+                )
         if can_batch_predraft:
             m_arr = host_arr[:, :1]
             anchors = mx.where(
@@ -472,11 +523,18 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 drafter, rows, captured, host_arr, m_arr + 1, anchors
             )
         stochastic_results = host_arr.tolist()
+        if batch_predrafted and any(not host[-1] for host in stochastic_results):
+            drafter.discard_predraft()
+            batch_predrafted = False
         stochastic_results = [
             bg._settled_verify(
                 host,
                 samplers[index],
-                None if lps is None else lps[index],
+                (
+                    bg._logprobs(logits[index])
+                    if lps is None and not host[-1]
+                    else (None if lps is None else lps[index])
+                ),
                 state.drafts,
                 state.draft_accept_lps,
             )
