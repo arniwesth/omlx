@@ -5437,7 +5437,7 @@ def _run_verify_cycle_chain(
 
     accept_ms = (time.perf_counter() - cycle_t0) * 1000
 
-    def draft_next():
+    def draft_next(cache_committed: bool = True):
         if follower:
             state.next_main = mx.array([int(emit_last_id)], dtype=mx.uint32)
             state.drafts = None
@@ -5507,6 +5507,24 @@ def _run_verify_cycle_chain(
             )
             state.copy_drafts = True
         state.next_main = next_main
+        # Overlap full SSD-PLE prefetch with SSE emit when all next-block host tokens are known (context copy).
+        if copied and draft_jobs is None and cache_committed:
+            for _cand in (
+                gen_batch.model,
+                getattr(gen_batch.model, "_language_model", None),
+                getattr(gen_batch.model, "language_model", None),
+            ):
+                _ple_pf = getattr(_cand, "prefetch_ple_decode", None)
+                if callable(_ple_pf):
+                    try:
+                        _ple_pf(
+                            gen_batch.prompt_cache,
+                            [int(emit_last_id), *(int(t) for t in copied)],
+                            advise_only=False,
+                        )
+                    except Exception:
+                        pass
+                    break
         state.stats.mtp_head_ms += (time.perf_counter() - t0) * 1000
 
     def finish(shared_commit_ms=0.0):
@@ -5556,7 +5574,7 @@ def _run_verify_cycle_chain(
             else:
                 state.controller.observe(k, m, 0.0, time_sample=False)
         if draft_first:
-            draft_next()
+            draft_next(cache_committed=False)
         t0 = time.perf_counter()
         if use_tree:
             tree_rollback(

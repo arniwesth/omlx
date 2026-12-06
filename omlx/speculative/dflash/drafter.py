@@ -82,13 +82,14 @@ class _Predraft:
     """A block drafted before the host read how many verify rows committed."""
 
     uids: tuple
-    keys: list[mx.array]
-    values: list[mx.array]
+    keys: list[mx.array] | None
+    values: list[mx.array] | None
     pos: mx.array
     bases: list[int]
     unfed: list[int]
     proposals: list[tuple]
     contexts: list[mx.array] = field(default_factory=list)
+    kv_in_place: bool = False
 
 
 def _pad_ring(array: mx.array, capacity: int, axis: int, fill: int = 0) -> mx.array:
@@ -648,7 +649,9 @@ class DFlashDrafter:
             raise RuntimeError("DFlash predraft does not match the drafting cohort")
         if len(states) != len(pre.uids):
             raise RuntimeError("DFlash predraft batch size mismatch")
-        cohort.keys, cohort.values, cohort.pos = pre.keys, pre.values, pre.pos
+        if not pre.kv_in_place:
+            cohort.keys, cohort.values = pre.keys, pre.values
+        cohort.pos = pre.pos
         for idx, (state, count) in enumerate(zip(states, counts)):
             row = self._row(state.uid)
             row.fed = pre.bases[idx] + pre.unfed[idx] + int(count)
@@ -900,17 +903,37 @@ class DFlashDrafter:
         else:
             totals = base_arr + mx.concatenate(counts).astype(mx.int32)
         query_offsets = totals
-        write_slots = [
-            mx.array([(b + j) % capacity for j in range(n)], dtype=mx.int32)
-            for b, n in zip(bases, lengths)
-        ]
-        # Fresh wrappers: an index assignment rebinds the wrapped array, and a
-        # predraft must leave the cohort's rings untouched.
-        pos = mx.stop_gradient(cohort.pos)
-        for index, (b, n, slots_b) in enumerate(zip(bases, lengths, write_slots)):
+        # In-place KV ring updates via contiguous SliceUpdate avoid copying
+        # ~10 MB of ring KV every cycle. Safe on commit=True and on commit=False
+        # (predraft) whenever written slots are disjoint from all live attended
+        # positions (unwrapped b + n <= capacity, or n <= spare capacity - slots);
+        # cohort.pos stays untouched on predraft so discard_predraft leaves every
+        # attended position bit-identical.
+        kv_inplace = self._predraft is None and (
+            commit
+            or all(
+                (b + n <= capacity) or (n <= capacity - slots)
+                for b, n in zip(bases, lengths)
+            )
+        )
+        if kv_inplace and commit:
+            pos = cohort.pos
+            cohort.pos = None
+        else:
+            pos = mx.stop_gradient(cohort.pos)
+        for index, (b, n) in enumerate(zip(bases, lengths)):
             if not n:
                 continue
-            pos[index, slots_b] = mx.arange(b, b + n, dtype=mx.int32)
+            s0 = b % capacity
+            if s0 + n <= capacity:
+                pos[index, s0 : s0 + n] = mx.arange(b, b + n, dtype=mx.int32)
+            else:
+                first = capacity - s0
+                rem = n - first
+                pos[index, s0:capacity] = mx.arange(b, b + first, dtype=mx.int32)
+                pos[index, 0:rem] = mx.arange(b + first, b + n, dtype=mx.int32)
+        if kv_inplace and commit:
+            cohort.pos = pos
         # Use zero-copy Split-K ring attention when supported; skip materializing
         # the dense (B, 1, block, capacity + block) bool mask in that case.
         use_ring_splitk = (
@@ -990,15 +1013,38 @@ class DFlashDrafter:
                 ctx_values = ctx_values * self.value_scale
             ctx_keys = model.rope(ctx_keys, offset=base_arr)
 
-            ring_keys = mx.stop_gradient(cohort.keys[layer_index])
-            ring_values = mx.stop_gradient(cohort.values[layer_index])
-            for index, (n, slots_b) in enumerate(zip(lengths, write_slots)):
+            if kv_inplace:
+                # Drop cohort references before SliceUpdate so MLX donates each
+                # ring buffer in-place instead of deep-copying the full ring.
+                ring_keys = cohort.keys[layer_index]
+                ring_values = cohort.values[layer_index]
+                cohort.keys[layer_index] = None
+                cohort.values[layer_index] = None
+            else:
+                ring_keys = mx.stop_gradient(cohort.keys[layer_index])
+                ring_values = mx.stop_gradient(cohort.values[layer_index])
+            for index, (b, n) in enumerate(zip(bases, lengths)):
                 if not n:
                     continue
-                ring_keys[index, :, slots_b, :] = ctx_keys[index, :, :n, :]
-                ring_values[index, :, slots_b, :] = ctx_values[index, :, :n, :]
-            new_keys.append(ring_keys)
-            new_values.append(ring_values)
+                s0 = b % capacity
+                if s0 + n <= capacity:
+                    ring_keys[index, :, s0 : s0 + n, :] = ctx_keys[index, :, :n, :]
+                    ring_values[index, :, s0 : s0 + n, :] = ctx_values[index, :, :n, :]
+                else:
+                    first = capacity - s0
+                    rem = n - first
+                    ring_keys[index, :, s0:capacity, :] = ctx_keys[index, :, :first, :]
+                    ring_values[index, :, s0:capacity, :] = ctx_values[
+                        index, :, :first, :
+                    ]
+                    ring_keys[index, :, 0:rem, :] = ctx_keys[index, :, first:n, :]
+                    ring_values[index, :, 0:rem, :] = ctx_values[index, :, first:n, :]
+            if kv_inplace:
+                cohort.keys[layer_index] = ring_keys
+                cohort.values[layer_index] = ring_values
+            else:
+                new_keys.append(ring_keys)
+                new_values.append(ring_values)
 
             queries = attn.q_norm(
                 queries.reshape(batch, block, attn.n_heads, -1)
@@ -1060,9 +1106,10 @@ class DFlashDrafter:
             h = residual + x
 
         if commit:
-            cohort.keys = new_keys
-            cohort.values = new_values
-            cohort.pos = pos
+            if not kv_inplace:
+                cohort.keys = new_keys
+                cohort.values = new_values
+                cohort.pos = pos
             for index, ((_state, row, *_), b, n) in enumerate(
                 zip(rows, bases, lengths)
             ):
@@ -1160,12 +1207,13 @@ class DFlashDrafter:
         if not commit:
             self._predraft = _Predraft(
                 uids=tuple(uids),
-                keys=new_keys,
-                values=new_values,
+                keys=None if kv_inplace else new_keys,
+                values=None if kv_inplace else new_values,
                 pos=pos,
                 bases=bases,
                 unfed=[],
                 proposals=proposals,
                 contexts=[h_ctx[i : i + 1, :n] for i, n in enumerate(lengths)],
+                kv_in_place=kv_inplace,
             )
         return proposals

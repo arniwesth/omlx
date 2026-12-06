@@ -5069,11 +5069,39 @@ class DiskBackedShardedEmbedding(nn.Module):
 
     def _plan(self, host: np.ndarray):
         """Shards, local rows and tensor families for a chunk; None when the touched shards differ."""
-        offsets = np.asarray(self.shard_offsets, dtype=np.int64)
+        offsets = self.__dict__.get("_shard_offsets_np")
+        if offsets is None or offsets.size != len(self.shard_offsets):
+            offsets = np.asarray(self.shard_offsets, dtype=np.int64)
+            self.__dict__["_shard_offsets_np"] = offsets
         shard = np.searchsorted(offsets, host, side="right") - 1
         local = host - offsets[shard]
         touched = [int(index) for index in np.unique(shard)]
         specs = [self._shard_specs[index] for index in touched]
+        uniform = self.__dict__.get("_uniform_plan_meta")
+        if uniform is None and self._shard_specs:
+            first_spec = self._shard_specs[0]
+            u_bits, u_gs = first_spec[3], first_spec[4]
+            u_fams = [0] if u_bits is None else [0, 1, 2]
+            u_dtypes = {
+                family: self._tensor_readers[first_spec[family]].tensor_dtype(
+                    first_spec[family]
+                )
+                for family in u_fams
+            }
+            all_specs = self._shard_specs.values()
+            if all(spec[3:] == (u_bits, u_gs) for spec in all_specs) and all(
+                self._tensor_readers[spec[family]].tensor_dtype(spec[family])
+                == u_dtypes[family]
+                for spec in all_specs
+                for family in u_fams
+            ):
+                uniform = (u_fams, u_dtypes, u_bits, u_gs)
+            else:
+                uniform = False
+            self.__dict__["_uniform_plan_meta"] = uniform
+        if uniform:
+            families, dtypes, bits, group_size = uniform
+            return shard, local, touched, specs, families, dtypes, bits, group_size
         bits, group_size = specs[0][3], specs[0][4]
         families = [0] if bits is None else [0, 1, 2]
         dtypes = {
@@ -5113,11 +5141,8 @@ class DiskBackedShardedEmbedding(nn.Module):
             tables[family] = table
         return table
 
-    def _assemble_small(self, host: np.ndarray, plan) -> dict[int, np.ndarray] | None:
-        """``_assemble`` for a few rows: one byte gather per tensor family and
-        file instead of one call per row. Every page the rows touch is advised
-        before the copy, as ``_assemble`` advises a decode token's rows, so
-        evicted pages are read together rather than faulted one by one."""
+    def _plan_small_reads(self, plan):
+        """Build per-(family, reader) byte-offset descriptors for small gathers."""
         shard, local, _, _, families, dtypes, _, _ = plan
         np_types = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "U32": "<u4", "F8_E4M3": "u1"}
         reads = []
@@ -5130,38 +5155,81 @@ class DiskBackedShardedEmbedding(nn.Module):
                 return None
             offsets = bases[shard] + local * width
             row_readers = reader_ids[shard]
-            for reader_id in np.unique(row_readers):
-                mask = row_readers == reader_id
-                reads.append((family, readers[int(reader_id)], mask, offsets[mask], width))
+            if len(readers) == 1:
+                reads.append((family, readers[0], slice(None), offsets, width))
+            else:
+                for reader_id in np.unique(row_readers):
+                    mask = row_readers == reader_id
+                    reads.append((family, readers[int(reader_id)], mask, offsets[mask], width))
+        return reads, dtypes, np_types
+
+    @staticmethod
+    def _advise_small_reads(reads) -> None:
+        """Issue grouped per-reader MADV_WILLNEED before reading so evicted pages fault in parallel."""
+        per_reader: dict[int, tuple[_SafeTensorMMap, list[np.ndarray]]] = {}
         for _, reader, _, row_offsets, width in reads:
+            p0 = row_offsets // _PLE_PAGE_SIZE
+            p1 = (row_offsets + width - 1) // _PLE_PAGE_SIZE
+            entry = per_reader.get(id(reader))
+            if entry is None:
+                per_reader[id(reader)] = (reader, [p0, p1])
+            else:
+                entry[1].append(p0)
+                entry[1].append(p1)
+        for reader, page_parts in per_reader.values():
             with reader._resource_lock:
                 if reader._mapping is None:
                     raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
-                pages = np.unique(
-                    np.concatenate(
-                        (
-                            row_offsets // _PLE_PAGE_SIZE,
-                            (row_offsets + width - 1) // _PLE_PAGE_SIZE,
-                        )
-                    )
-                )
-                for page in pages.tolist():
-                    reader._mapping.madvise(
-                        mmap.MADV_WILLNEED, page * _PLE_PAGE_SIZE, _PLE_PAGE_SIZE
-                    )
+                pages = np.unique(np.concatenate(page_parts))
+                if pages.size:
+                    map_len = len(reader._mapping)
+                    for page in pages.tolist():
+                        start = page * _PLE_PAGE_SIZE
+                        length = min(_PLE_PAGE_SIZE, map_len - start)
+                        if length > 0:
+                            reader._mapping.madvise(mmap.MADV_WILLNEED, start, length)
+
+    def _assemble_small(self, host: np.ndarray, plan) -> dict[int, np.ndarray] | None:
+        """``_assemble`` for a few rows: one vectorized gather per tensor family and
+        file instead of one call per row. Every touched page is advised in one
+        grouped burst per file before copying so evicted pages read in parallel."""
+        planned = self._plan_small_reads(plan)
+        if planned is None:
+            return None
+        reads, dtypes, np_types = planned
+        self._advise_small_reads(reads)
         buffers: dict[int, np.ndarray] = {}
         for family, reader, mask, row_offsets, width in reads:
             out = buffers.setdefault(family, np.empty((host.size, width), dtype=np.uint8))
             with reader._resource_lock:
                 if reader._mapping is None:
                     raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
-                mapped = np.frombuffer(reader._mapping, dtype=np.uint8)
-                try:
-                    out[mask] = mapped[
-                        row_offsets[:, None] + np.arange(width, dtype=np.int64)
-                    ]
-                finally:
-                    del mapped
+                if width % 8 == 0 and not (row_offsets & 7).any():
+                    mapped64 = np.frombuffer(
+                        reader._mapping,
+                        dtype=np.uint64,
+                        count=len(reader._mapping) // 8,
+                    )
+                    out64 = out.view(np.uint64)
+                    w64 = width // 8
+                    try:
+                        if w64 == 1:
+                            out64[mask, 0] = mapped64[row_offsets >> 3]
+                        else:
+                            out64[mask] = mapped64[
+                                (row_offsets >> 3)[:, None]
+                                + np.arange(w64, dtype=np.int64)
+                            ]
+                    finally:
+                        del mapped64
+                else:
+                    mapped = np.frombuffer(reader._mapping, dtype=np.uint8)
+                    try:
+                        out[mask] = mapped[
+                            row_offsets[:, None] + np.arange(width, dtype=np.int64)
+                        ]
+                    finally:
+                        del mapped
         return {family: out.view(np_types[dtypes[family]]) for family, out in buffers.items()}
 
     def _assemble(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
@@ -5310,11 +5378,21 @@ class DiskBackedShardedEmbedding(nn.Module):
             raise IndexError("embedding index is outside the sharded vocabulary")
         return host
 
-    def prefetch(self, indices: mx.array) -> None:
-        """Assemble a chunk's rows on the prefetch worker; a later call with the same indices consumes them."""
-        host = self._host_indices(indices)
+    def _assemble_prefetch(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
+        if host.size <= _PLE_SMALL_GATHER_ROWS:
+            small = self._assemble_small(host, plan)
+            if small is not None:
+                return small
+        return self._assemble(host, plan)
+
+    def prefetch_host(self, host: np.ndarray) -> None:
+        """Queue a host-index chunk onto the prefetch worker without any device sync."""
+        self._require_owner()
+        host = np.asarray(host, dtype=np.int64).reshape(-1)
         if host.size == 0:
             return
+        if int(host.min()) < 0 or int(host.max()) >= self.shard_offsets[-1]:
+            raise IndexError("embedding index is outside the sharded vocabulary")
         with self._prefetch_lock:
             if self._prefetch_closed:
                 return
@@ -5330,8 +5408,40 @@ class DiskBackedShardedEmbedding(nn.Module):
                 future.cancel()
             self._pending[key] = (
                 plan,
-                self._prefetch_executor.submit(self._assemble, host, plan),
+                self._prefetch_executor.submit(self._assemble_prefetch, host, plan),
             )
+
+    def _advise_host_owned(self, host: np.ndarray) -> None:
+        # Runs on _prefetch_executor; never acquire _prefetch_lock (close() holds
+        # _prefetch_lock while shutting down _prefetch_executor before closing readers).
+        if self._prefetch_closed:
+            return
+        plan = self._plan(host)
+        if plan is None:
+            return
+        planned = self._plan_small_reads(plan)
+        if planned is not None:
+            self._advise_small_reads(planned[0])
+
+    def advise_host(self, host: np.ndarray) -> None:
+        """Queue non-blocking MADV_WILLNEED for unseen pages onto the prefetch worker."""
+        self._require_owner()
+        host = np.asarray(host, dtype=np.int64).reshape(-1)
+        if host.size == 0:
+            return
+        if int(host.min()) < 0 or int(host.max()) >= self.shard_offsets[-1]:
+            return
+        with self._prefetch_lock:
+            if self._prefetch_closed:
+                return
+            self._prefetch_executor.submit(self._advise_host_owned, host)
+
+    def prefetch(self, indices: mx.array) -> None:
+        """Assemble a chunk's rows on the prefetch worker; a later call with the same indices consumes them."""
+        host = self._host_indices(indices)
+        if host.size == 0:
+            return
+        self.prefetch_host(host)
 
     def __call__(self, indices: mx.array) -> mx.array:
         self._require_owner()
@@ -6155,36 +6265,19 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             return mirror[1]
         return np.asarray(cache[3]).astype(np.int64)
 
-    def _call_host(self, input_ids: mx.array, cache: Optional[ArraysCache]):
-        """``__call__`` for an SSD-backed table, hashing the rows on the host.
-
-        The rows must be read on the host, so the token ids are needed there.
-        ``schedule_host_inputs`` queued the ids and the previous window before
-        the first layer, so reading them waits only for the step that produced
-        them; hashing on the device would also wait for the layers queued
-        before this one (and one more device round trip)."""
-        tokens = np.asarray(input_ids).astype(np.int64)
-        prev = self._host_previous_context(tokens, cache)
-        history = np.concatenate([prev, tokens], axis=-1)
-        if cache is not None:
-            token_history = mx.concatenate(
-                [self._previous_context(input_ids, cache), input_ids.astype(mx.int64)],
-                axis=-1,
-            )
-            cache.update_window(3, token_history, self.context_len)
-            cache._qwen4_ple_host_hist = (
-                cache[3],
-                history[:, -self.context_len :].copy(),
-            )
-            cache._qwen4_ple_last_host = (prev, tokens)
-        active_tree = qwen4_tree_verify.get_active_tree()
+    def _host_indices_for(
+        self,
+        tokens: np.ndarray,
+        prev: np.ndarray,
+        active_tree=None,
+    ) -> np.ndarray:
+        """Compute host n-gram row indices matching ``_call_host`` (linear or tree)."""
         if (
             active_tree is not None
             and tokens.shape == (1, active_tree.num_nodes)
             and self.ngram_size == 3
         ):
             gdn_anc = active_tree.host_gdn_anc()  # (M, 3): cols 1, 2 are anc2, anc1
-            m = active_tree.num_nodes
             eos = int(self.eos_token_id)
             t0 = tokens[0]
             a1 = gdn_anc[:, 2]
@@ -6208,11 +6301,69 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     mixed_ids[..., None] % sizes[None, None, start:end]
                     + offsets[None, None, start:end]
                 )
-            indices = np.concatenate(blocks, axis=-1)
-        else:
-            indices = self._host_ngram_indices(history, tokens.shape[1])
+            return np.concatenate(blocks, axis=-1)
+        history = np.concatenate([prev, tokens], axis=-1)
+        return self._host_ngram_indices(history, tokens.shape[1])
+
+    def _call_host(self, input_ids: mx.array, cache: Optional[ArraysCache]):
+        """``__call__`` for an SSD-backed table, hashing the rows on the host.
+
+        The rows must be read on the host, so the token ids are needed there.
+        ``schedule_host_inputs`` queued the ids and the previous window before
+        the first layer, so reading them waits only for the step that produced
+        them; hashing on the device would also wait for the layers queued
+        before this one (and one more device round trip)."""
+        tokens = np.asarray(input_ids).astype(np.int64)
+        prev = self._host_previous_context(tokens, cache)
+        history = np.concatenate([prev, tokens], axis=-1)
+        if cache is not None:
+            token_history = mx.concatenate(
+                [self._previous_context(input_ids, cache), input_ids.astype(mx.int64)],
+                axis=-1,
+            )
+            cache.update_window(3, token_history, self.context_len)
+            cache._qwen4_ple_host_hist = (
+                cache[3],
+                history[:, -self.context_len :].copy(),
+            )
+            cache._qwen4_ple_last_host = (prev, tokens)
+        active_tree = qwen4_tree_verify.get_active_tree()
+        indices = self._host_indices_for(tokens, prev, active_tree=active_tree)
         embeddings = self.ngram_embedding.gather_host(indices.reshape(-1), indices.shape)
         return embeddings.reshape(*embeddings.shape[:-2], -1)
+
+    def prefetch_host(
+        self,
+        host_tokens: np.ndarray,
+        cache: Optional[ArraysCache],
+        *,
+        active_tree=None,
+        advise_only: bool = False,
+    ) -> None:
+        """Prefetch or MADV_WILLNEED rows for known host decode tokens without GPU sync."""
+        tbl = self.ngram_embedding
+        fn = getattr(tbl, "advise_host" if advise_only else "prefetch_host", None)
+        if fn is None:
+            return
+        tokens = np.asarray(host_tokens, dtype=np.int64)
+        if tokens.ndim == 1:
+            tokens = tokens[None, :]
+        if tokens.size == 0:
+            return
+        # Only use host-mirrored previous context (never trigger a device sync here).
+        if cache is None or cache[3] is None:
+            prev = np.full(
+                (tokens.shape[0], self.context_len), self.eos_token_id, dtype=np.int64
+            )
+        else:
+            mirror = getattr(cache, "_qwen4_ple_host_hist", None)
+            if mirror is None or mirror[0] is not cache[3]:
+                return
+            prev = mirror[1]
+            if prev.shape[0] != tokens.shape[0]:
+                return
+        indices = self._host_indices_for(tokens, prev, active_tree=active_tree)
+        fn(indices.reshape(-1))
 
     def prefetch(self, next_ids: mx.array, previous_context: mx.array) -> None:
         """Gather the rows of an upcoming chunk ahead of time (SSD-backed tables only)."""
@@ -7075,6 +7226,30 @@ class LanguageModel(Qwen3_5LanguageModel):
                 self._ple_lookahead_logged = True
                 logger.info("PLE gather-ahead active: next prefill chunk rows are gathered during the current chunk")
 
+    def prefetch_ple_decode(
+        self,
+        caches,
+        host_tokens,
+        *,
+        active_tree=None,
+        advise_only: bool = False,
+    ) -> None:
+        """Async prefetch (or MADV_WILLNEED) SSD-PLE rows for upcoming decode tokens."""
+        if caches is None:
+            return
+        for idx in self.model._ple_layer_ids:
+            if idx >= len(caches):
+                continue
+            ple = getattr(self.model.layers[idx], "ple", None)
+            if ple is None:
+                continue
+            ple.ple_embedding.prefetch_host(
+                host_tokens,
+                caches[idx],
+                active_tree=active_tree,
+                advise_only=advise_only,
+            )
+
     def mtp_forward(
         self,
         hidden_states,
@@ -7262,34 +7437,109 @@ class LanguageModel(Qwen3_5LanguageModel):
                 if snapshot is not None:
                     pending_ple.append((cache, snapshot))
 
-            path_arr = mx.array(path, dtype=mx.int32)
             # 1. Commit all 30 GDN ArraysCache layers along `path`.
             if gdn_states is not None:
                 for cache, _gen in gdn_states._entries:
                     qwen35_gdn_verify_fused.commit_tree_path(cache, path)
                 # 2. Compact all 10 QSAKVCache layers onto `past_len .. past_len + keep - 1`.
-                for cache in gdn_states.caches:
-                    if type(cache) is QSAKVCache:
-                        pos_info = gdn_states._positions.get(id(cache))
-                        past_len = int(pos_info[2]) if pos_info is not None else int(cache.offset) - block_size
-                        src_idx = past_len + path_arr
-                        end = past_len + keep
-                        if cache.keys is not None:
-                            cache.keys[:, :, past_len:end, :] = mx.take(cache.keys, src_idx, axis=2)
-                            cache.values[:, :, past_len:end, :] = mx.take(cache.values, src_idx, axis=2)
-                        cache.offset = end
-                        if cache._index_keys is not None:
-                            cache._index_keys[:, past_len:end, :] = mx.take(
-                                cache._index_keys, src_idx, axis=1
+                # Only rows starting at `first_diff` need moving. When `past_len >= 1024`,
+                # gather ONLY the tiny (keep - first_diff)-row K/V picks on `mx.cpu` in
+                # unified memory: `cache.keys`/`cache.values` were already evaluated by
+                # verify attention, so this detaches them in ~0.1 ms WITHOUT stalling
+                # behind an in-flight GPU predraft, letting MLX donate the huge KV banks
+                # in-place instead of deep-copying O(context_len) bytes. Keep the small
+                # `_index_keys`/`_index_position_ids` updates lazy (they are still lazy
+                # after verify and would otherwise force a sync behind predraft).
+                first_diff = next((i for i, v in enumerate(path) if v != i), keep)
+                move_rel_gpu = mx.array(path[first_diff:], dtype=mx.int32)
+                kv_detach_plan = []
+                kv_to_eval = []
+                lazy_plan = []
+                with mx.stream(mx.cpu):
+                    move_rel_cpu = mx.array(path[first_diff:], dtype=mx.int32)
+                    for cache in gdn_states.caches:
+                        if type(cache) is QSAKVCache:
+                            pos_info = gdn_states._positions.get(id(cache))
+                            past_len = (
+                                int(pos_info[2])
+                                if pos_info is not None
+                                else int(cache.offset) - block_size
                             )
-                            cache._index_position_ids[..., past_len:end] = mx.take(
-                                cache._index_position_ids, src_idx, axis=-1
-                            )
-                            cache._index_offset = end
-                            cache._pooled_index_offset = min(
-                                int(getattr(cache, "_pooled_index_offset", 0)),
-                                past_len // 4,
-                            )
+                            dst_start = past_len + first_diff
+                            end = past_len + keep
+                            win_end = past_len + block_size
+                            if cache.keys is not None and past_len >= 1024:
+                                pk = mx.contiguous(
+                                    mx.take(
+                                        cache.keys[:, :, past_len:win_end, :],
+                                        move_rel_cpu,
+                                        axis=2,
+                                    )
+                                )
+                                pv = mx.contiguous(
+                                    mx.take(
+                                        cache.values[:, :, past_len:win_end, :],
+                                        move_rel_cpu,
+                                        axis=2,
+                                    )
+                                )
+                                kv_to_eval.extend((pk, pv))
+                                kv_detach_plan.append(
+                                    (cache, past_len, dst_start, end, win_end, pk, pv)
+                                )
+                            else:
+                                lazy_plan.append((cache, past_len, dst_start, end, win_end))
+                    if kv_to_eval:
+                        mx.eval(*kv_to_eval)
+                for cache, past_len, dst_start, end, win_end, pk, pv in kv_detach_plan:
+                    cache.keys[:, :, dst_start:end, :] = pk
+                    cache.values[:, :, dst_start:end, :] = pv
+                    cache.offset = end
+                    if cache._index_keys is not None:
+                        cache._index_keys[:, dst_start:end, :] = mx.take(
+                            cache._index_keys[:, past_len:win_end, :],
+                            move_rel_gpu,
+                            axis=1,
+                        )
+                        cache._index_position_ids[..., dst_start:end] = mx.take(
+                            cache._index_position_ids[..., past_len:win_end],
+                            move_rel_gpu,
+                            axis=-1,
+                        )
+                        cache._index_offset = end
+                        cache._pooled_index_offset = min(
+                            int(getattr(cache, "_pooled_index_offset", 0)),
+                            past_len // 4,
+                        )
+                for cache, past_len, dst_start, end, win_end in lazy_plan:
+                    if cache.keys is not None:
+                        cache.keys[:, :, dst_start:end, :] = mx.take(
+                            cache.keys[:, :, past_len:win_end, :],
+                            move_rel_gpu,
+                            axis=2,
+                        )
+                        cache.values[:, :, dst_start:end, :] = mx.take(
+                            cache.values[:, :, past_len:win_end, :],
+                            move_rel_gpu,
+                            axis=2,
+                        )
+                    cache.offset = end
+                    if cache._index_keys is not None:
+                        cache._index_keys[:, dst_start:end, :] = mx.take(
+                            cache._index_keys[:, past_len:win_end, :],
+                            move_rel_gpu,
+                            axis=1,
+                        )
+                        cache._index_position_ids[..., dst_start:end] = mx.take(
+                            cache._index_position_ids[..., past_len:win_end],
+                            move_rel_gpu,
+                            axis=-1,
+                        )
+                        cache._index_offset = end
+                        cache._pooled_index_offset = min(
+                            int(getattr(cache, "_pooled_index_offset", 0)),
+                            past_len // 4,
+                        )
                 gdn_states._active = False
 
             # 3. Restore PLE layer state along `path`.
