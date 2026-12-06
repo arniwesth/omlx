@@ -2916,7 +2916,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if not (
             x.ndim == 3
             and x.shape[0] == 1
-            and 2 <= x.shape[1] <= 32
+            and 1 <= x.shape[1] <= 32
             and x.dtype == mx.bfloat16
             and causal_mask
             and type(cache) is QSAKVCache
@@ -2995,14 +2995,14 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 batch, length, self.num_key_value_heads, -1
             ).transpose(0, 2, 1, 3)
             keys, values = cache.update_and_fetch(new_keys, values)
-            gate = mx.sigmoid(
-                q_2d.reshape(length, self.num_attention_heads, 2, -1)[:, :, 1]
-            ).reshape(batch, length, -1)
+            gate = None
+            gate_q = q_out
         else:
             queries, keys, values, gate, _ = self._prepare_projected_qkv(
                 q_out, k_out, v_out, cache, position_ids, None, None
             )
             gate = mx.sigmoid(gate)
+            gate_q = None
 
         projected = projected.reshape(
             batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim
@@ -3059,6 +3059,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             selected_blocks,
             q_offset=past_len,
             scale=self.scale,
+            gate_q=gate_q,
         )
         if output is None:
             # Defensive fallback (cache already updated): attend selected blocks + causal tail directly.
@@ -3089,7 +3090,15 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 scale=self.scale,
                 mask=valid.reshape(batch * length, 1, 1, sel_w),
             ).reshape(batch, length, -1, self.head_dim)
-        output = output.reshape(batch, length, -1) * gate
+            if gate is None:
+                gate = mx.sigmoid(
+                    q_out.reshape(batch, length, self.num_attention_heads, 2, -1)[:, :, :, 1]
+                ).reshape(batch, length, -1)
+            output = output.reshape(batch, length, -1) * gate
+        elif gate is not None:
+            output = output.reshape(batch, length, -1) * gate
+        else:
+            output = output.reshape(batch, length, -1)
         return _VERIFIER._linear(self.o_proj, output)
 
     def _nax_dense_verify_eligible(

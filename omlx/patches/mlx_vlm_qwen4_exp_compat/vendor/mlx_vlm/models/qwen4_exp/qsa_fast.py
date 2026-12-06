@@ -1951,8 +1951,9 @@ def nax_sparse_gqa_verify(
     *,
     q_offset: int,
     scale: float | None = None,
+    gate_q: mx.array | None = None,
 ) -> mx.array | None:
-    """Metal 4 NAX sparse GQA main attention for verify widths (M >= 2)."""
+    """Metal 4 NAX Split-K sparse GQA main attention for verify widths (M >= 1)."""
     global _NAX_QSA_MAIN_DISABLED, _NAX_QSA_MAIN_PROVEN
     if _NAX_QSA_MAIN_DISABLED or not qsa_nax.nax_available():
         return None
@@ -1960,7 +1961,7 @@ def nax_sparse_gqa_verify(
         queries.ndim != 4
         or queries.shape[0] != 1
         or queries.shape[1] not in _SPARSE_GQA_QUERY_HEADS
-        or queries.shape[2] < 2
+        or queries.shape[2] < 1
         or queries.shape[-1] != 256
         or not isinstance(keys, mx.array)
         or keys.ndim != 4
@@ -1985,6 +1986,7 @@ def nax_sparse_gqa_verify(
             selected_blocks,
             q_offset=q_offset,
             scale=scale,
+            gate_q=gate_q,
         )
         if not _NAX_QSA_MAIN_PROVEN:
             mx.eval(output)
