@@ -1255,7 +1255,7 @@ def _nax_prefill(
 
 def nax_verify_compatible(module, hyper_input: mx.array) -> bool:
     """Whether an armed non-row-exact verify window (M = 2..32) can use the
-    3-launch Metal 4 NAX HC verify kernels."""
+    2-launch Metal 4 NAX HC verify kernels."""
     return (
         enabled()
         and not _NAX_DISABLED
@@ -1265,7 +1265,7 @@ def nax_verify_compatible(module, hyper_input: mx.array) -> bool:
 
 
 def nax_verify_forward(module, hyper_input: mx.array, write=None):
-    """Run the 3-launch Metal 4 NAX HC verify pipeline; returns None on fallback."""
+    """Run the 2-launch Metal 4 NAX HC verify pipeline; returns None on fallback."""
     return hc_nax_verify.forward(module, hyper_input, write)
 
 
