@@ -4509,64 +4509,97 @@ _NUCLEUS_CANDIDATES = 512
 
 
 def _nucleus_verify_eligible(sampler, vocab: int) -> bool:
-    """Target filter is exactly top-p (no top-k, min-p or XTC) on a wide vocab."""
+    """Target filter is top-p and/or min-p (no top-k or XTC) on a wide vocab."""
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
+    min_p = float(getattr(sampler, "min_p", 0.0) or 0.0)
+    has_top_p = 0.0 < top_p < 1.0
+    has_min_p = (
+        0.0 < min_p < 1.0
+        and int(getattr(sampler, "min_tokens_to_keep", 1) or 1) == 1
+    )
     return (
         vocab > 2 * _NUCLEUS_CANDIDATES
         and float(getattr(sampler, "temp", 0.0) or 0.0) > 0.0
-        and 0.0 < top_p < 1.0
+        and (has_top_p or has_min_p)
         and int(getattr(sampler, "top_k", 0) or 0) == 0
-        and float(getattr(sampler, "min_p", 0.0) or 0.0) == 0.0
         and float(getattr(sampler, "xtc_probability", 0.0) or 0.0) <= 0.0
         and getattr(sampler, "_mtp_sampling_logits", None) is not None
     )
 
 
-def _nucleus_support(sampler, combined_lp):
-    """Top-p density on the ``_NUCLEUS_CANDIDATES`` likeliest tokens of each row.
+def _nucleus_support(sampler, logits_or_lp, *, raw_logits: bool = False):
+    """Top-p / min-p density on the ``_NUCLEUS_CANDIDATES`` likeliest tokens of each row.
 
-    ``exact`` is 1 only when every row's nucleus fits inside its candidates.
+    When ``raw_logits=True``, reads BF16/FP16 raw logits directly without
+    materializing a full-vocab FP32 log-softmax buffer. ``exact`` is 1 only
+    when every row's surviving support fits strictly inside its candidates.
     """
+    import math
+
     import mlx.core as mx
 
     from omlx.utils.sampling import top_k_indices_wide
 
-    top_p = float(sampler.top_p)
+    top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
+    min_p = float(getattr(sampler, "min_p", 0.0) or 0.0)
     temp = float(sampler.temp)
-    ids = top_k_indices_wide(combined_lp, _NUCLEUS_CANDIDATES)
-    vals = mx.take_along_axis(combined_lp, ids, axis=-1)
-    order = mx.argsort(-vals.astype(mx.float32), axis=-1)
+    has_top_p = 0.0 < top_p < 1.0
+    has_min_p = 0.0 < min_p < 1.0
+
+    ids = top_k_indices_wide(logits_or_lp, _NUCLEUS_CANDIDATES)
+    vals = mx.take_along_axis(logits_or_lp, ids, axis=-1).astype(mx.float32)
+    if raw_logits and has_top_p:
+        lse = mx.logsumexp(logits_or_lp.astype(mx.float32), axis=-1, keepdims=True)
+        vals = vals - lse
+    order = mx.argsort(-vals, axis=-1)
     vals = mx.take_along_axis(vals, order, axis=-1)
     ids = mx.take_along_axis(ids, order, axis=-1)
-    # Same rule as apply_top_p: drop a token once the mass above it reaches top_p.
-    probs = mx.exp(vals.astype(mx.float32))
-    total = mx.exp(combined_lp.astype(mx.float32)).sum(axis=-1, keepdims=True)
-    mass_above = mx.cumsum(probs, axis=-1, inclusive=False)
-    num_kept = (mass_above < top_p * total).sum(axis=-1, keepdims=True).astype(
-        mx.int32
-    )
-    cutoff = mx.take_along_axis(vals, num_kept - 1, axis=-1)
+
+    cutoff = None
+    if has_top_p:
+        probs = mx.exp(vals)
+        if raw_logits:
+            total = 1.0
+        else:
+            total = mx.exp(logits_or_lp.astype(mx.float32)).sum(axis=-1, keepdims=True)
+        mass_above = mx.cumsum(probs, axis=-1, inclusive=False)
+        num_kept = (mass_above < top_p * total).sum(axis=-1, keepdims=True).astype(
+            mx.int32
+        )
+        cutoff = mx.take_along_axis(vals, num_kept - 1, axis=-1)
+    if has_min_p:
+        min_cut = vals[:, :1] + math.log(min_p)
+        cutoff = min_cut if cutoff is None else mx.maximum(cutoff, min_cut)
+
     exact = mx.all(vals[:, -1:] < cutoff)
-    scaled = (mx.where(vals < cutoff, -float("inf"), vals) * (1.0 / temp)).astype(
-        mx.float32
-    )
+    scaled = mx.where(vals < cutoff, -float("inf"), vals) * (1.0 / temp)
     logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
     return ids, logp, exact
 
 
 def _verify_stochastic(
-    sampler, combined_lp, drafts, draft_accept_lps, *, allow_nucleus=True
+    sampler,
+    combined_lp,
+    drafts,
+    draft_accept_lps,
+    *,
+    allow_nucleus=True,
+    raw_logits=None,
 ):
     """``_stochastic_verify_tokens`` packet plus a trailing 1 when it is valid."""
     import mlx.core as mx
 
+    src = raw_logits if raw_logits is not None else combined_lp
     if allow_nucleus and int(drafts.shape[0]) > 0 and _nucleus_verify_eligible(
-        sampler, combined_lp.shape[-1]
+        sampler, src.shape[-1]
     ):
-        ids, logp, exact = _nucleus_support(sampler, combined_lp)
+        ids, logp, exact = _nucleus_support(
+            sampler, src, raw_logits=raw_logits is not None
+        )
         packet = _verify_on_support(ids, logp, drafts, draft_accept_lps)
         return mx.concatenate([packet, exact.astype(mx.int32).reshape(1)])
-    packet = _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps)
+    lp = combined_lp if combined_lp is not None else _logprobs(raw_logits)
+    packet = _stochastic_verify_tokens(sampler, lp, drafts, draft_accept_lps)
     return mx.concatenate([packet, mx.ones((1,), dtype=mx.int32)])
 
 
@@ -4892,7 +4925,7 @@ def _run_verify_cycle_chain(
         # A follower has no draft distribution; this sync only completes its
         # forward before rank zero's result replaces the outcome.
         if greedy_result is None:
-            targets = _greedy_targets(combined_lp)  # (k+1,)
+            targets = _greedy_targets(rows)  # (k+1,)
             matches = (targets[:k] == state.drafts.astype(mx.int32)).astype(mx.int32)
             m_arr = mx.cumprod(matches).sum().reshape(1)
             host_arr = mx.concatenate([m_arr, targets, state.drafts.astype(mx.int32)])
@@ -4952,9 +4985,8 @@ def _run_verify_cycle_chain(
                     combined_lp,
                     state.drafts,
                     state.draft_accept_lps,
-                    allow_nucleus=not (
-                        can_predraft and callable(getattr(drafter, "predraft", None))
-                    ),
+                    allow_nucleus=True,
+                    raw_logits=rows,
                 )
             if can_predraft:
                 m_arr = result[:1]
@@ -4981,6 +5013,9 @@ def _run_verify_cycle_chain(
             if not verify_packet[-1]:
                 # The dense redraw can choose a different row or correction.
                 prepared_block = None
+                if predrafted:
+                    drafter.discard_predraft()
+                    predrafted = False
             host = _settled_verify(
                 verify_packet,
                 sampler,
