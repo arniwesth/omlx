@@ -42,9 +42,9 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
-from . import qwen35_gdn_verify_fused, row_exact_gemv
+from . import qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
-from .qwen35_verify_qmm import is_row_exact_armed
+from .qwen35_verify_qmm import is_nax_available, is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
 
 logger = logging.getLogger(__name__)
@@ -2288,10 +2288,51 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     l2_norm,
                 )
             return original_verify(verifier, layer, inputs, mask, cache)
-        mixed_qkv, z, b, a = verifier._linears(
-            (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
-            inputs,
-        )
+        fused_in = None
+        if is_nax_available() and not is_row_exact_armed():
+            fused_in = _one_row_fused_projections(
+                (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
+                inputs.dtype,
+            )
+        if fused_in is not None:
+            w_in, s_in, b_in, split_indices, gs_in, bits_in, mode_in = fused_in
+            batch_in, len_in, k_in = inputs.shape
+            rows_in = batch_in * len_in
+            x2_in = inputs.reshape(rows_in, k_in)
+            if rows_in > 16 and qwen35_verify_qmm.skinny_eligible(
+                rows_in, k_in, s_in.shape[0], bits_in, gs_in, inputs.dtype
+            ):
+                from ..custom_kernels import nax_skinny_qmm
+
+                proj_out = nax_skinny_qmm.skinny_qmm(
+                    x2_in,
+                    w_in,
+                    s_in,
+                    b_in,
+                    k_in,
+                    s_in.shape[0],
+                    bits=bits_in,
+                    group_size=gs_in,
+                )
+            else:
+                proj_out = mx.quantized_matmul(
+                    x2_in,
+                    w_in,
+                    scales=s_in,
+                    biases=b_in,
+                    transpose=True,
+                    group_size=gs_in,
+                    bits=bits_in,
+                    mode=mode_in,
+                )
+            mixed_qkv, z, b, a = mx.split(
+                proj_out.reshape(batch_in, len_in, -1), split_indices, axis=-1
+            )
+        else:
+            mixed_qkv, z, b, a = verifier._linears(
+                (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
+                inputs,
+            )
         inv = layer.head_k_dim**-0.5
         if l2_norm:
             q_scale = mx.array(inv, dtype=inputs.dtype)
@@ -2311,14 +2352,12 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             layer.head_v_dim,
             l2=l2_norm,
         )
-        fused = not l2_norm and qwen35_gdn_verify_fused.fused_eligible(
-            layer, q, cache, length
-        )
+        fused = qwen35_gdn_verify_fused.fused_eligible(layer, q, cache, length)
         # The stock recording keeps an fp32 state per position and row each cycle.
         replayed = not fused and qwen35_gdn_verify_fused.replay_eligible(
             layer, q, cache, length
         )
-        if fused and 0 not in cache._speculation["records"]:
+        if (fused or replayed) and 0 not in cache._speculation["records"]:
             qwen35_gdn_verify_fused.record_window(
                 cache, 0, cache[0], mixed_qkv, layer.conv_kernel_size - 1
             )
@@ -2380,9 +2419,11 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         if not _ENGAGED_LOGGED:
             _ENGAGED_LOGGED = True
             logger.info(
-                "[gdn-prework] fused verify prework engaged (S=%d, l2=%s)",
+                "[gdn-prework] fused verify prework engaged (S=%d, l2=%s, fused_rec=%s, fused_in=%s)",
                 length,
                 l2_norm,
+                fused,
+                fused_in is not None,
             )
         return result
 
