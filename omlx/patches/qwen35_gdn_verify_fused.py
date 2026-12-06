@@ -682,7 +682,8 @@ def verify_block(layer, cache, q, k, v, a, b, z):
             + output_shapes[1:],
             output_dtypes=[q.dtype, mx.float32] + output_dtypes[1:],
         )
-        qwen35_verify_qmm.register_group_sums(out, sums)
+        if not qwen35_verify_qmm.is_nax_available():
+            qwen35_verify_qmm.register_group_sums(out, sums)
         start = final[0] if replay else state
         record_block(cache, 1, layer, start, (k, v, a, b), length)
         return out
@@ -705,16 +706,29 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         output_shapes=[(batch, length, width), (batch * length, width // 64)],
         output_dtypes=[q.dtype, mx.float32],
     )
-    qwen35_verify_qmm.register_group_sums(out, sums)
+    if not qwen35_verify_qmm.is_nax_available():
+        qwen35_verify_qmm.register_group_sums(out, sums)
     start = outs[1] if replay else state
     rows = (k, v, a, b)
     record_block(cache, 1, layer, start, rows, length)
     return out
 
 
+_KEEP_ARRAYS: dict[tuple[int, ...], mx.array] = {}
+
+
+def _keep_array(lengths: tuple[int, ...]) -> mx.array:
+    arr = _KEEP_ARRAYS.get(lengths)
+    if arr is None:
+        arr = mx.array(lengths, dtype=mx.int32)
+        if len(_KEEP_ARRAYS) < 256:
+            _KEEP_ARRAYS[lengths] = arr
+    return arr
+
+
 def record_block(cache, index, layer, start, rows, length):
     """Record a replayable block; the slot holds its lazy final state."""
-    full = mx.full((start.shape[0],), length, dtype=mx.int32)
+    full = _keep_array((int(length),) * int(start.shape[0]))
     final = replay_state(layer, start, rows, full)
     record = ("replay", start, rows, int(length), layer, final)
     cache._speculation["records"][int(index)] = record
@@ -765,7 +779,7 @@ def _commit_replay(cache, index, record, lengths):
     if all(value == length for value in lengths):
         cache[index] = final
         return
-    keep = mx.array(lengths, dtype=mx.int32)
+    keep = _keep_array(tuple(int(v) for v in lengths))
     state = replay_state(layer, start, rows, keep)
     cache[index] = state
     # Only the fused verify of the next block reads the pending replay.
