@@ -18,10 +18,11 @@ import numpy as np
 from mlx_vlm.models.rope_utils import initialize_rope
 
 from ...patches import qwen35_verify_qmm
+from ...patches.module_cache import stacked_quantized_weights
 
 
 def gated_mlp(mlp, x: mx.array) -> mx.array:
-    """Gated MLP; eight-row verify shapes fuse gate, up and swiglu."""
+    """Gated MLP; fuses gate+up on sg8 (M1-M4) or stacked NAX qmm (M5+)."""
     gate = getattr(mlp, "gate_proj", None)
     up = getattr(mlp, "up_proj", None)
     # The fused kernel computes SiLU gating; MLPs with their own activation
@@ -36,6 +37,44 @@ def gated_mlp(mlp, x: mx.array) -> mx.array:
             x.reshape(batch * length, width), gate, up
         )
         return mlp.down_proj(hidden.reshape(batch, length, -1))
+    if (
+        gate is not None
+        and up is not None
+        and not hasattr(mlp, "act_fn")
+        and qwen35_verify_qmm.is_nax_available()
+        and x.ndim == 3
+    ):
+        stacked = stacked_quantized_weights(
+            (gate, up), "_omlx_dflash_gate_up", dtype=x.dtype
+        )
+        if stacked is not None:
+            weights, scales, biases, offsets, gs, bits, mode = stacked
+            batch, length, width = x.shape
+            rows = batch * length
+            x2 = x.reshape(rows, width)
+            if rows > 16 and qwen35_verify_qmm.skinny_eligible(
+                rows, width, scales.shape[0], bits, gs, x.dtype
+            ):
+                from ...custom_kernels import nax_skinny_qmm
+
+                gu = nax_skinny_qmm.skinny_qmm(
+                    x2, weights, scales, biases, width, scales.shape[0],
+                    bits=bits, group_size=gs,
+                )
+            else:
+                gu = mx.quantized_matmul(
+                    x2,
+                    weights,
+                    scales=scales,
+                    biases=biases,
+                    transpose=True,
+                    group_size=gs,
+                    bits=bits,
+                    mode=mode,
+                )
+            split = offsets[0]
+            hidden = nn.silu(gu[:, :split]) * gu[:, split:]
+            return mlp.down_proj(hidden.reshape(batch, length, -1))
     return mlp(x)
 
 
@@ -68,6 +107,18 @@ def project_qkv(attn, x: mx.array, context: mx.array) -> tuple:
     if fused is None:
         project_kv = getattr(attn, "_project_kv", None)
         if project_kv is None:
+            if context.dtype == x.dtype:
+                width = int(context.shape[1])
+                both = mx.concatenate([context, x], axis=1)
+                k_both = attn.k_proj(both)
+                v_both = attn.v_proj(both)
+                return (
+                    attn.q_proj(x),
+                    k_both[:, :width],
+                    v_both[:, :width],
+                    k_both[:, width:],
+                    v_both[:, width:],
+                )
             return (
                 attn.q_proj(x),
                 attn.k_proj(context),

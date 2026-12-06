@@ -328,6 +328,33 @@ _DECODE_SELECT_ROWS_MASK_EPILOGUE = r"""
     }
 """
 
+_DECODE_SELECT_ROWS_BLOCKS_EPILOGUE = r"""
+    // Emit each row's K winning block ids in strictly ascending order directly
+    // for qsa_nax.sparse_gqa_attention (no bool mask or FP32 score sheet).
+    if (skip != 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < PER; ++j) {
+        const uint simd_hits = simd_sum((hits >> j) & 1u);
+        if (lane == 0) {
+            sg_counts[j][sg] = simd_hits;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device int* out_row = blocks + size_t(row) * uint(K);
+    uint carry = 0;
+    for (uint j = 0; j < PER; ++j) {
+        const uint v = sg_counts[j][lane];
+        const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+        const uint hit = (hits >> j) & 1u;
+        const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
+        if (hit) {
+            out_row[rank] = int(j * TG + tid);
+        }
+        carry += simd_sum(v);
+    }
+"""
+
 _SCORE_PROBE_SOURCE = r"""
     const uint n = uint(pk_shape[1]);
     const uint h = threadgroup_position_in_grid.z;
@@ -778,6 +805,101 @@ def decode_block_selection_scores_masks(
             threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
             output_shapes=[(rows, past_len + rows)],
             output_dtypes=[mx.bool_],
+        )[0]
+        if signature not in _DECODE_SELECT_VALIDATED:
+            mx.eval(result)
+            _DECODE_SELECT_VALIDATED.add(signature)
+        return result
+    except Exception as error:
+        _DECODE_SELECT_FAILED[signature] = str(error)
+        return None
+
+
+def decode_block_selection_scores_blocks(
+    index_queries: mx.array,
+    pooled_keys: mx.array,
+    *,
+    head_dim: int,
+    past_len: int,
+    compress_ratio: int,
+    block_topk: int,
+) -> mx.array | None:
+    """Fused FP32 block scoring + radix top-k returning ascending block ids
+    ``[1, rows, block_topk]`` (int32) directly from 16-bit ``index_queries``
+    ``[1, heads, rows, head_dim]`` and ``pooled_keys`` ``[1, max_blocks, head_dim]``.
+
+    Intended for non-row-exact Metal 4 NAX sparse verify (skips the
+    ``_fused_score_select_exact`` bit-identity probe and avoids materializing
+    the FP32 score sheet or ``[rows, past_len + rows]`` bool mask).
+    """
+    if _DECODE_SELECT_DISABLED:
+        return None
+    if (
+        index_queries.ndim != 4
+        or pooled_keys.ndim != 3
+        or index_queries.shape[0] != 1
+        or pooled_keys.shape[0] != 1
+        or index_queries.dtype not in (mx.bfloat16, mx.float16)
+        or pooled_keys.dtype != index_queries.dtype
+        or index_queries.shape[3] != head_dim
+        or pooled_keys.shape[2] != head_dim
+        or compress_ratio <= 0
+    ):
+        return None
+    heads = int(index_queries.shape[1])
+    rows = int(index_queries.shape[2])
+    if (
+        not 1 <= rows <= 32
+        or heads * head_dim * 4 > _DECODE_SELECT_MAX_TQ_BYTES
+    ):
+        return None
+    min_blocks = (past_len + 1) // compress_ratio
+    need_blocks = (past_len + rows) // compress_ratio
+    if not 0 < block_topk < min_blocks or int(pooled_keys.shape[1]) < need_blocks:
+        return None
+    per_thread = _select_per_thread(need_blocks)
+    if per_thread is None:
+        return None
+    signature = (
+        "scores_blocks_rows",
+        index_queries.dtype,
+        heads,
+        head_dim,
+        block_topk,
+        compress_ratio,
+        per_thread,
+    )
+    if signature in _DECODE_SELECT_FAILED:
+        return None
+    try:
+        kernel = _DECODE_SELECT_KERNELS.get("scores_blocks_rows")
+        if kernel is None:
+            kernel = mx.fast.metal_kernel(
+                name="omlx_qwen4_qsa_decode_score_select_blocks",
+                input_names=["iq", "pk", "divisor", "past_len"],
+                output_names=["blocks"],
+                header=_DECODE_SELECT_HEADER,
+                source=_DECODE_SELECT_SCORES_ROWS_PROLOGUE
+                + _DECODE_SELECT_RADIX_CORE
+                + _DECODE_SELECT_ROWS_BLOCKS_EPILOGUE,
+                ensure_row_contiguous=True,
+            )
+            _DECODE_SELECT_KERNELS["scores_blocks_rows"] = kernel
+        past_array = mx.array([past_len], dtype=mx.int32)
+        result = kernel(
+            inputs=[index_queries, pooled_keys, _select_divisor(head_dim), past_array],
+            template=[
+                ("T", index_queries.dtype),
+                ("H", heads),
+                ("D_IDX", head_dim),
+                ("K", block_topk),
+                ("R", compress_ratio),
+                ("PER", per_thread),
+            ],
+            grid=(_DECODE_SELECT_THREADS, rows, 1),
+            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
+            output_shapes=[(1, rows, block_topk)],
+            output_dtypes=[mx.int32],
         )[0]
         if signature not in _DECODE_SELECT_VALIDATED:
             mx.eval(result)
@@ -1800,7 +1922,7 @@ def _nax_sparse_gqa_attention(
         or q_offset + queries.shape[2] > keys.shape[2]
     ):
         return None
-    if queries.shape[2] < _NATIVE_MAIN_MIN_ROWS or not qsa_nax.nax_available():
+    if queries.shape[2] < 4 or not qsa_nax.nax_available():
         return None
     try:
         output = qsa_nax.sparse_gqa_attention(
@@ -1813,6 +1935,58 @@ def _nax_sparse_gqa_attention(
         if not _NAX_QSA_MAIN_PROVEN:
             # Prove the JIT pipelines before later cache updates make a
             # fallback unsafe (same reasoning as the native kernel).
+            mx.eval(output)
+            _NAX_QSA_MAIN_PROVEN = True
+        return output
+    except Exception:
+        _NAX_QSA_MAIN_DISABLED = True
+        return None
+
+
+def nax_sparse_gqa_verify(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    selected_blocks: mx.array,
+    *,
+    q_offset: int,
+    scale: float | None = None,
+) -> mx.array | None:
+    """Metal 4 NAX sparse GQA main attention for verify widths (M >= 2)."""
+    global _NAX_QSA_MAIN_DISABLED, _NAX_QSA_MAIN_PROVEN
+    if _NAX_QSA_MAIN_DISABLED or not qsa_nax.nax_available():
+        return None
+    if (
+        queries.ndim != 4
+        or queries.shape[0] != 1
+        or queries.shape[1] not in _SPARSE_GQA_QUERY_HEADS
+        or queries.shape[2] < 2
+        or queries.shape[-1] != 256
+        or not isinstance(keys, mx.array)
+        or keys.ndim != 4
+        or values.shape != keys.shape
+        or keys.shape[0] != 1
+        or keys.shape[1] != 2
+        or keys.shape[-1] != 256
+        or queries.dtype != mx.bfloat16
+        or keys.dtype != mx.bfloat16
+        or values.dtype != mx.bfloat16
+        or selected_blocks.ndim != 3
+        or selected_blocks.shape != (1, queries.shape[2], 512)
+        or q_offset < 0
+        or q_offset + queries.shape[2] > keys.shape[2]
+    ):
+        return None
+    try:
+        output = qsa_nax.sparse_gqa_attention(
+            queries,
+            keys,
+            values,
+            selected_blocks,
+            q_offset=q_offset,
+            scale=scale,
+        )
+        if not _NAX_QSA_MAIN_PROVEN:
             mx.eval(output)
             _NAX_QSA_MAIN_PROVEN = True
         return output
@@ -2344,6 +2518,8 @@ __all__ = [
     "contiguous_causal_gathered_qsa_decode",
     "contiguous_causal_query_chunk",
     "decode_block_selection_mask",
+    "decode_block_selection_scores_blocks",
     "masked_decode_sdpa",
+    "nax_sparse_gqa_verify",
     "pool_completed_index_keys",
 ]

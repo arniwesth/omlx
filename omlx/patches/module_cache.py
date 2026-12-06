@@ -99,4 +99,77 @@ def stacked_weights(
     return stacked, offsets
 
 
-__all__ = ["cached_per_module", "stacked_weights"]
+def stacked_quantized_weights(
+    linears: Sequence[nn.Module], slot: str, dtype=None
+):
+    """Row-stack matching affine ``nn.QuantizedLinear`` modules once, zero-copy.
+
+    Replaces each linear's ``weight``/``scales``/``biases`` with contiguous row
+    views of the single stacked buffer and caches ``(weights, scales, biases,
+    offsets, group_size, bits, mode)`` in the first linear's ``__dict__[slot]``.
+    Returns ``None`` if any linear is not a matching bias-free affine
+    ``QuantizedLinear``.
+    """
+    first = linears[0]
+    if not isinstance(first, nn.QuantizedLinear):
+        return None
+    bits = int(first.bits)
+    group_size = int(first.group_size)
+    mode = getattr(first, "mode", "affine")
+    if mode != "affine" or first.biases is None or "bias" in first:
+        return None
+    if dtype is not None and (
+        first.scales.dtype != dtype or first.biases.dtype != dtype
+    ):
+        return None
+    for linear in linears[1:]:
+        if not (
+            isinstance(linear, nn.QuantizedLinear)
+            and int(linear.bits) == bits
+            and int(linear.group_size) == group_size
+            and getattr(linear, "mode", "affine") == mode
+            and linear.biases is not None
+            and "bias" not in linear
+            and linear.scales.dtype == first.scales.dtype
+            and linear.biases.dtype == first.biases.dtype
+        ):
+            return None
+
+    current = tuple(
+        chain.from_iterable(
+            (linear.weight, linear.scales, linear.biases) for linear in linears
+        )
+    )
+    entry = first.__dict__.get(slot)
+    if entry is not None and len(entry[0]) == len(current) and all(
+        map(is_, entry[0], current)
+    ):
+        return entry[1]
+
+    weights = mx.concatenate([linear.weight for linear in linears], axis=0)
+    scales = mx.concatenate([linear.scales for linear in linears], axis=0)
+    biases = mx.concatenate([linear.biases for linear in linears], axis=0)
+    mx.eval(weights, scales, biases)
+    offsets = []
+    offset = 0
+    for linear in linears:
+        rows = linear.weight.shape[0]
+        linear.weight = weights[offset : offset + rows]
+        linear.scales = scales[offset : offset + rows]
+        linear.biases = biases[offset : offset + rows]
+        offset += rows
+        offsets.append(offset)
+    offsets.pop()
+    views = tuple(
+        chain.from_iterable(
+            (linear.weight, linear.scales, linear.biases) for linear in linears
+        )
+    )
+    mx.eval(views)
+    mx.clear_cache()
+    payload = (weights, scales, biases, offsets, group_size, bits, mode)
+    first.__dict__[slot] = (views, payload)
+    return payload
+
+
+__all__ = ["cached_per_module", "stacked_quantized_weights", "stacked_weights"]
