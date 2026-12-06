@@ -118,6 +118,8 @@ def set_verify_qmm_armed(flag: bool, *, row_exact: bool = False) -> None:
     """
     _ROUTE_ARMED.value = bool(flag) and not row_exact
     _ROUTE_ARMED.row_exact = bool(flag) and bool(row_exact)
+    if not flag:
+        clear_group_sums()
     _ROUTE_ARMED.layers = 0
 
 
