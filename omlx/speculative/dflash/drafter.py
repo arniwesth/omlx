@@ -835,29 +835,55 @@ class DFlashDrafter:
             if not n:
                 continue
             pos[index, slots_b] = mx.arange(b, b + n, dtype=mx.int32)
-        # Attend the newest ``slots`` committed positions; block keys always.
-        # Unwritten slots hold position -1 until the ring fills.
-        ring_valid = (
-            (pos >= 0) & (pos >= (totals - slots)[:, None]) & (pos < totals[:, None])
+        # Use zero-copy Split-K ring attention when supported; skip materializing
+        # the dense (B, 1, block, capacity + block) bool mask in that case.
+        use_ring_splitk = (
+            bool(model.layers)
+            and kernels.ring_attention_eligible(
+                model.layers[0].self_attn.n_heads,
+                model.layers[0].self_attn.n_kv_heads,
+                model.layers[0].self_attn.head_dim,
+                capacity,
+                dtype,
+                sinks=getattr(model.layers[0].self_attn, "attention_sink_bias", None),
+            )
+            and all(
+                getattr(l.self_attn, "attention_sink_bias", None) is None
+                for l in model.layers
+            )
         )
-        if self.causal or self.query_windows:
-            history = mx.broadcast_to(ring_valid[:, None, :], (batch, block, capacity))
-            positions = mx.arange(block)
-            block_mask = mx.ones((block, block), dtype=mx.bool_)
-            if self.query_windows:
-                lower = totals[:, None] + positions - slots
-                history = history & (pos[:, None, :] >= lower[:, :, None])
-            if self.causal:
-                block_mask = positions[None, :] <= positions[:, None]
+        mask = None
+        if not use_ring_splitk:
+            # Attend the newest ``slots`` committed positions; block keys always.
+            # Unwritten slots hold position -1 until the ring fills.
+            ring_valid = (
+                (pos >= 0)
+                & (pos >= (totals - slots)[:, None])
+                & (pos < totals[:, None])
+            )
+            if self.causal or self.query_windows:
+                history = mx.broadcast_to(
+                    ring_valid[:, None, :], (batch, block, capacity)
+                )
+                positions = mx.arange(block)
+                block_mask = mx.ones((block, block), dtype=mx.bool_)
                 if self.query_windows:
-                    block_mask = block_mask & (positions[None, :] >= positions[:, None] - slots)
-            mask = mx.concatenate(
-                [history, mx.broadcast_to(block_mask, (batch, block, block))], axis=2
-            )[:, None]
-        else:
-            mask = mx.concatenate(
-                [ring_valid, mx.ones((batch, block), dtype=mx.bool_)], axis=1
-            )[:, None, None, :]
+                    lower = totals[:, None] + positions - slots
+                    history = history & (pos[:, None, :] >= lower[:, :, None])
+                if self.causal:
+                    block_mask = positions[None, :] <= positions[:, None]
+                    if self.query_windows:
+                        block_mask = block_mask & (
+                            positions[None, :] >= positions[:, None] - slots
+                        )
+                mask = mx.concatenate(
+                    [history, mx.broadcast_to(block_mask, (batch, block, block))],
+                    axis=2,
+                )[:, None]
+            else:
+                mask = mx.concatenate(
+                    [ring_valid, mx.ones((batch, block), dtype=mx.bool_)], axis=1
+                )[:, None, None, :]
 
         new_keys, new_values = [], []
         for layer_index, layer in enumerate(model.layers):
@@ -911,17 +937,32 @@ class DFlashDrafter:
                 prop_values = prop_values * self.value_scale
             queries = model.rope(queries, offset=query_offsets)
             prop_keys = model.rope(prop_keys, offset=query_offsets)
-            keys = mx.concatenate([ring_keys, prop_keys], axis=2)
-            values = mx.concatenate([ring_values, prop_values], axis=2)
-            attended = mx.fast.scaled_dot_product_attention(
-                queries,
-                keys,
-                values,
-                scale=attn.scale,
-                mask=mask,
-                sinks=getattr(attn, "attention_sink_bias", None),
-            )
-            attended = attended.transpose(0, 2, 1, 3).reshape(batch, block, -1)
+            if use_ring_splitk:
+                attended = kernels.ring_attention_splitk(
+                    queries,
+                    ring_keys,
+                    ring_values,
+                    prop_keys,
+                    prop_values,
+                    pos,
+                    totals,
+                    scale=attn.scale,
+                    slots=slots,
+                    causal=self.causal,
+                    query_windows=self.query_windows,
+                )
+            else:
+                keys = mx.concatenate([ring_keys, prop_keys], axis=2)
+                values = mx.concatenate([ring_values, prop_values], axis=2)
+                attended = mx.fast.scaled_dot_product_attention(
+                    queries,
+                    keys,
+                    values,
+                    scale=attn.scale,
+                    mask=mask,
+                    sinks=getattr(attn, "attention_sink_bias", None),
+                )
+                attended = attended.transpose(0, 2, 1, 3).reshape(batch, block, -1)
             attended = attn.o_proj(variants.gate_output(attn, x, attended))
             if attention_conv is not None:
                 if wide:
