@@ -138,9 +138,7 @@ _REPLAY = """
         int keep = keep_rows[b_idx];
         float lane_g = 0.0f, lane_b = 0.0f;
         if (int(lane) < keep) {
-            int gi = (b_idx * P + lane) * Hv + hv;
-            lane_g = gdn_decay(pa[gi], dtb, neg_a);
-            lane_b = gdn_beta(pb[gi]);
+            __REPLAY_AB__
         }
         for (int t = 0; t < keep; ++t) {
             float gt = simd_shuffle(lane_g, ushort(t));
@@ -227,8 +225,17 @@ _NORM_GATE = """
 """
 
 
-def _kernel(main: bool, replay: bool):
-    key = (main, replay)
+_REPLAY_AB_UNPACKED = """int gi = (b_idx * P + lane) * Hv + hv;
+            lane_g = gdn_decay(pa[gi], dtb, neg_a);
+            lane_b = gdn_beta(pb[gi]);"""
+
+_REPLAY_AB_PACKED = """uint pbase = (b_idx * uint(P) + lane) * uint(P_PROJ_S);
+            lane_g = gdn_decay(pproj[pbase + uint(PA_OFF) + hv], dtb, neg_a);
+            lane_b = gdn_beta(pproj[pbase + uint(PB_OFF) + hv]);"""
+
+
+def _kernel(main: bool, replay: bool, packed_replay: bool = False):
+    key = (main, replay, bool(packed_replay))
     kernel = _KERNELS.get(key)
     if kernel is not None:
         return kernel
@@ -236,14 +243,25 @@ def _kernel(main: bool, replay: bool):
     outputs = []
     body = _PROLOGUE
     if replay:
-        inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
+        if packed_replay:
+            inputs += ["pk", "pv", "pproj", "keep_rows"]
+        else:
+            inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
         outputs.append("state_out")
-        body += _REPLAY
+        body += _REPLAY.replace(
+            "__REPLAY_AB__",
+            _REPLAY_AB_PACKED if packed_replay else _REPLAY_AB_UNPACKED,
+        )
     if main:
         inputs += ["q", "k", "v", "a", "b"]
         outputs.insert(0, "y")
         body += _MAIN
-    name = "omlx_gdn_verify" + ("_main" if main else "") + ("_replay" if replay else "")
+    name = (
+        "omlx_gdn_verify"
+        + ("_main" if main else "")
+        + ("_replay" if replay else "")
+        + ("_pproj" if (replay and packed_replay) else "")
+    )
     kernel = mx.fast.metal_kernel(
         name=name,
         input_names=inputs,
@@ -326,9 +344,7 @@ _MEGA_BODY = """
         }
     }
     if (sg == 0 && int(lane) < T) {
-        int gi = (b_idx * T + lane) * Hv + hv;
-        tg_g[lane] = gdn_decay(a[gi], dtb, neg_a);
-        tg_b[lane] = gdn_beta(b[gi]);
+        __MAIN_AB__
     }
     __REPLAY_LOAD__
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -419,7 +435,7 @@ _MEGA_BODY = """
         }
         ss = simd_sum(ss);
         float inv = metal::precise::rsqrt(ss / 128.0f + EPS);
-        auto zp = z + row * 128 + lane * 4;
+        __MAIN_ZP__
         auto op = out + row * 128 + lane * 4;
         float part = 0.0f;
         for (int i = 0; i < 4; ++i) {
@@ -446,11 +462,31 @@ _MEGA_REPLAY_DECL = """
 
 _MEGA_REPLAY_LOAD = """
     if (sg == 1 && int(lane) < keep) {
-        int gi = (b_idx * P + lane) * Hv + hv;
-        tg_pg[lane] = gdn_decay(pa[gi], dtb, neg_a);
-        tg_pb[lane] = gdn_beta(pb[gi]);
+        __MEGA_REPLAY_AB__
     }
 """
+
+_MEGA_MAIN_AB_UNPACKED = """int gi = (b_idx * T + lane) * Hv + hv;
+        tg_g[lane] = gdn_decay(a[gi], dtb, neg_a);
+        tg_b[lane] = gdn_beta(b[gi]);"""
+
+_MEGA_MAIN_AB_PACKED = """uint pbase = (b_idx * uint(T) + lane) * uint(PROJ_S);
+        tg_g[lane] = gdn_decay(proj[pbase + uint(A_OFF) + hv], dtb, neg_a);
+        tg_b[lane] = gdn_beta(proj[pbase + uint(B_OFF) + hv]);"""
+
+_MEGA_MAIN_ZP_UNPACKED = "auto zp = z + row * 128 + lane * 4;"
+_MEGA_MAIN_ZP_PACKED = (
+    "auto zp = proj + (b_idx * uint(T) + uint(t)) * uint(PROJ_S)"
+    " + uint(Z_OFF) + hv * 128 + lane * 4;"
+)
+
+_MEGA_REPLAY_AB_UNPACKED = """int gi = (b_idx * P + lane) * Hv + hv;
+        tg_pg[lane] = gdn_decay(pa[gi], dtb, neg_a);
+        tg_pb[lane] = gdn_beta(pb[gi]);"""
+
+_MEGA_REPLAY_AB_PACKED = """uint pbase = (b_idx * uint(P) + lane) * uint(P_PROJ_S);
+        tg_pg[lane] = gdn_decay(pproj[pbase + uint(PA_OFF) + hv], dtb, neg_a);
+        tg_pb[lane] = gdn_beta(pproj[pbase + uint(PB_OFF) + hv]);"""
 
 _MEGA_REPLAY_OUT_BASE = """
     auto so_base = state_out + n * Dv * Dk + lane * NK;
@@ -511,8 +547,21 @@ def _supported_norm(norm) -> bool:
     )
 
 
-def _mega_kernel(replay: bool, eps: float, sigmoid_gate: bool = False):
-    key = ("mega", replay, float(eps), bool(sigmoid_gate))
+def _mega_kernel(
+    replay: bool,
+    eps: float,
+    sigmoid_gate: bool = False,
+    packed_main: bool = False,
+    packed_replay: bool = False,
+):
+    key = (
+        "mega",
+        replay,
+        float(eps),
+        bool(sigmoid_gate),
+        bool(packed_main),
+        bool(packed_replay),
+    )
     kernel = _KERNELS.get(key)
     if kernel is not None:
         return kernel
@@ -522,11 +571,29 @@ def _mega_kernel(replay: bool, eps: float, sigmoid_gate: bool = False):
     for marker, part in _MEGA_REPLAY_PARTS.items():
         body = body.replace(marker, part if replay else "")
     if replay:
-        inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
+        if packed_replay:
+            inputs += ["pk", "pv", "pproj", "keep_rows"]
+        else:
+            inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
         outputs.append("state_out")
-    inputs += ["q", "k", "v", "a", "b", "z", "norm_w"]
+        body = body.replace(
+            "__MEGA_REPLAY_AB__",
+            _MEGA_REPLAY_AB_PACKED if packed_replay else _MEGA_REPLAY_AB_UNPACKED,
+        )
+    if packed_main:
+        inputs += ["q", "k", "v", "proj", "norm_w"]
+    else:
+        inputs += ["q", "k", "v", "a", "b", "z", "norm_w"]
     body = (
-        body.replace("SIGMOID_EXP", _sigmoid_exp())
+        body.replace(
+            "__MAIN_AB__",
+            _MEGA_MAIN_AB_PACKED if packed_main else _MEGA_MAIN_AB_UNPACKED,
+        )
+        .replace(
+            "__MAIN_ZP__",
+            _MEGA_MAIN_ZP_PACKED if packed_main else _MEGA_MAIN_ZP_UNPACKED,
+        )
+        .replace("SIGMOID_EXP", _sigmoid_exp())
         .replace("EPS", f"{float(eps)!r}f")
         .replace("GATE_EXPR", "sig" if sigmoid_gate else "(g * sig)")
     )
@@ -534,6 +601,8 @@ def _mega_kernel(replay: bool, eps: float, sigmoid_gate: bool = False):
         "omlx_gdn_verify_mega"
         + ("_replay" if replay else "")
         + ("_sig" if sigmoid_gate else "")
+        + ("_pm" if packed_main else "")
+        + ("_pr" if (replay and packed_replay) else "")
         + "_eps"
         + f"{eps:.0e}".replace("-", "m")
     )
@@ -608,19 +677,36 @@ def fused_eligible(layer, q, cache, length) -> bool:
     )
 
 
+def _unpack_replay_rows(rows):
+    if len(rows) == 5:
+        pk, pv, pproj, pb_off, pa_off = rows
+        return (
+            True,
+            [pk, pv, pproj],
+            [
+                ("P", pk.shape[1]),
+                ("P_PROJ_S", pproj.shape[2]),
+                ("PB_OFF", pb_off),
+                ("PA_OFF", pa_off),
+            ],
+        )
+    pk, pv, pa, pb = rows
+    return False, [pk, pv, pa, pb], [("P", pk.shape[1])]
+
+
 def replay_state(layer, base, rows, keep):
     """State after the first ``keep[b]`` recorded rows of each batch row."""
-    pk, pv, pa, pb = rows
+    packed_replay, row_inputs, row_template = _unpack_replay_rows(rows)
     geo = _geometry(layer, base.shape[0])
-    (state,) = _kernel(False, True)(
-        inputs=[base, layer.A_log, layer.dt_bias, pk, pv, pa, pb, keep],
+    (state,) = _kernel(False, True, packed_replay=packed_replay)(
+        inputs=[base, layer.A_log, layer.dt_bias, *row_inputs, keep],
         template=[
-            ("InT", pk.dtype),
+            ("InT", row_inputs[0].dtype),
             ("Hk", geo["Hk"]),
             ("Hv", geo["Hv"]),
             ("Dk", geo["Dk"]),
             ("Dv", geo["Dv"]),
-            ("P", pk.shape[1]),
+            *row_template,
         ],
         grid=geo["grid"],
         threadgroup=(32, 4, 1),
@@ -630,12 +716,17 @@ def replay_state(layer, base, rows, keep):
     return state
 
 
-def verify_block(layer, cache, q, k, v, a, b, z):
+def verify_block(layer, cache, q, k, v, a, b, z, packed_proj=None):
     """Gated RMSNorm output of one verify block; records the block for commit.
 
     Returns ``(B, T, Hv * Dv)`` with its per-64 sums registered for the out
     projection. ``cache[1]`` becomes the lazy state after
     the whole block, and the speculative record keeps the block rows.
+
+    When ``packed_proj=(proj_3d, z_off, b_off, a_off)`` is provided from a
+    stacked ``QKVZBA`` projection, ``a``, ``b``, and ``z`` (plus the recorded
+    replay rows) are read directly from contiguous ``proj_3d`` with zero
+    split/copy launches.
     """
     batch, length = q.shape[:2]
     geo = _geometry(layer, batch)
@@ -644,9 +735,6 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         state = mx.zeros((batch, geo["Hv"], geo["Dv"], geo["Dk"]), dtype=mx.float32)
     pending = getattr(cache, "_omlx_gdn_pending", None)
     replay = pending is not None and pending[0] is state
-    a = a.reshape(batch, length, geo["Hv"])
-    b = b.reshape(batch, length, geo["Hv"])
-    z = z.reshape(batch, length, geo["Hv"], geo["Dv"])
     inputs = [state, layer.A_log, layer.dt_bias]
     template = [
         ("InT", q.dtype),
@@ -658,10 +746,12 @@ def verify_block(layer, cache, q, k, v, a, b, z):
     ]
     output_shapes = [(batch, length, geo["Hv"], geo["Dv"])]
     output_dtypes = [q.dtype]
+    packed_replay = False
     if replay:
-        _, base, rows, keep = pending
-        inputs = [base, layer.A_log, layer.dt_bias, *rows, keep]
-        template.append(("P", rows[0].shape[1]))
+        _, base, prev_rows, keep = pending
+        packed_replay, row_inputs, row_template = _unpack_replay_rows(prev_rows)
+        inputs = [base, layer.A_log, layer.dt_bias, *row_inputs, keep]
+        template.extend(row_template)
         output_shapes.append(base.shape)
         output_dtypes.append(mx.float32)
     sigmoid_gate = _is_sigmoid_norm(layer.norm)
@@ -671,11 +761,34 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         and batch * geo["Hv"] >= _MEGA_HEADS_PER_CORE * gpu_cores()
     ):
         width = geo["Hv"] * geo["Dv"]
+        if packed_proj is not None:
+            proj, z_off, b_off, a_off = packed_proj
+            mega_inputs = inputs + [q, k, v, proj, layer.norm.weight]
+            mega_template = template + [
+                ("PROJ_S", proj.shape[2]),
+                ("Z_OFF", z_off),
+                ("B_OFF", b_off),
+                ("A_OFF", a_off),
+            ]
+            rec_rows = (k, v, proj, b_off, a_off)
+            packed_main = True
+        else:
+            a = a.reshape(batch, length, geo["Hv"])
+            b = b.reshape(batch, length, geo["Hv"])
+            z = z.reshape(batch, length, geo["Hv"], geo["Dv"])
+            mega_inputs = inputs + [q, k, v, a, b, z, layer.norm.weight]
+            mega_template = template
+            rec_rows = (k, v, a, b)
+            packed_main = False
         out, sums, *final = _mega_kernel(
-            replay, layer.norm.eps, sigmoid_gate=sigmoid_gate
+            replay,
+            layer.norm.eps,
+            sigmoid_gate=sigmoid_gate,
+            packed_main=packed_main,
+            packed_replay=packed_replay,
         )(
-            inputs=inputs + [q, k, v, a, b, z, layer.norm.weight],
-            template=template,
+            inputs=mega_inputs,
+            template=mega_template,
             grid=(32, 8, batch * geo["Hv"]),
             threadgroup=(32, 8, 1),
             output_shapes=[(batch, length, width), (batch * length, width // 64)]
@@ -685,10 +798,19 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         if not qwen35_verify_qmm.is_nax_available():
             qwen35_verify_qmm.register_group_sums(out, sums)
         start = final[0] if replay else state
-        record_block(cache, 1, layer, start, (k, v, a, b), length)
+        record_block(cache, 1, layer, start, rec_rows, length)
         return out
+    if packed_proj is not None:
+        proj, z_off, b_off, a_off = packed_proj
+        z = proj[:, :, z_off:b_off].reshape(batch, length, geo["Hv"], geo["Dv"])
+        b = proj[:, :, b_off:a_off]
+        a = proj[:, :, a_off:]
+    else:
+        a = a.reshape(batch, length, geo["Hv"])
+        b = b.reshape(batch, length, geo["Hv"])
+        z = z.reshape(batch, length, geo["Hv"], geo["Dv"])
     inputs += [q, k, v, a, b]
-    outs = _kernel(True, replay)(
+    outs = _kernel(True, replay, packed_replay=packed_replay)(
         inputs=inputs,
         template=template,
         grid=geo["grid"],
@@ -743,22 +865,32 @@ def record_replay(cache, index, layer, start, rows, length, final):
     cache[index] = final
 
 
-def record_window(cache, index, previous, rows, width):
+def record_window(cache, index, previous, rows, width, final=None):
     """Record a causal window as its previous state plus the block rows.
 
     The commit slices the kept window from ``rows`` when it lies inside the
-    block, so no concatenation runs per verify.
+    block, so no concatenation runs per verify. When ``final`` is given (the
+    prework's contiguous end-of-block window), a full-block commit reuses it
+    directly with zero slice or copy.
     """
     transaction = cache._speculation
-    transaction["records"][int(index)] = ("window_pair", previous, rows, int(width))
+    transaction["records"][int(index)] = (
+        "window_pair",
+        previous,
+        rows,
+        int(width),
+        final,
+    )
 
 
 def _commit_window(cache, index, record, lengths):
-    _, previous, rows, width = record
+    _, previous, rows, width, final = record
     if len(set(lengths)) == 1:
         keep = lengths[0]
         if keep == 0:
             state = previous
+        elif final is not None and keep == rows.shape[1]:
+            state = final
         elif keep >= width:
             state = rows[:, keep - width : keep]
         else:
