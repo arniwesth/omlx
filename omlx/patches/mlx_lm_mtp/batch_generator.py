@@ -299,6 +299,12 @@ def apply() -> bool:
         def patched_filter(self, keep, *args, **kwargs):
             old_uids = list(getattr(self, "uids", []) or [])
             result = original_filter(self, keep, *args, **kwargs)
+            if len(old_uids) > 1 and len(getattr(self, "uids", ()) or ()) == 1:
+                from .. import qwen4_tree_verify
+
+                qwen4_tree_verify.unwrap_singleton_qsa_batch_cache(
+                    getattr(self, "prompt_cache", None)
+                )
             _prompt_priming.release_uids(self.model, set(old_uids) - set(self.uids))
             _release_drafter_uids(self.model, set(old_uids) - set(self.uids))
             _drop_invalid_mtp_state(self, "filter", log_empty=True)
