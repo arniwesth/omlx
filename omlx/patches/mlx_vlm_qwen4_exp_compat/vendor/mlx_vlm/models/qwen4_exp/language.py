@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Lock, RLock, local as _thread_local
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
@@ -31,7 +31,8 @@ from omlx.memory_monitor import (
 
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
-from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
+from omlx.patches import qwen35_deferred_realign
+from omlx.patches.vlm_batch_kv_capacity import _early_growth, _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_quantized_weights, stacked_weights
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
@@ -80,6 +81,8 @@ from . import attn_fused, hc_fused, qsa_nax
 _ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 _NAX_SPARSE_QSA_LOGGED = False
 _NAX_DENSE_QSA_LOGGED = False
+_QSA_TAIL_STATE = _thread_local()
+_QSA_MAX_TAIL = 64
 
 logger = logging.getLogger(__name__)
 
@@ -618,6 +621,16 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
             batch.index_keys = index_keys
             batch.index_position_ids = positions
             batch.index_offset = index_keys.shape[1]
+            if (
+                self._pooled_index_keys is not None
+                and self._pooled_index_offset > 0
+                and self._pooled_index_ratio is not None
+            ):
+                bank = _BatchPooledBank(1, self._pooled_index_ratio, self._pooled_index_tag)
+                bank.blocks = [int(self._pooled_index_offset)]
+                bank.tokens = [int(self.offset)]
+                bank.keys = self._pooled_index_keys[:, : self._pooled_index_offset]
+                batch._pooled_bank = bank
         return batch
 
     @classmethod
@@ -775,11 +788,66 @@ class BatchQSAKVCache:
     # True while the backing buffers are wider than ``index_offset``.
     _index_capacity_managed = False
 
+    # Deferred ragged rollback tails: row r holds valid tokens in
+    # [left_padding[r], _idx - _qsa_tail[r]). Avoids rolling 2+ GB on every
+    # ragged speculative rollback cycle; realigns lazily before foreign reads
+    # or once max(tail) > _QSA_MAX_TAIL.
+    _qsa_tail = None
+    _qsa_tail_ok = False
+
     def __init__(self, left_padding):
         self.kv_cache = BatchKVCache(left_padding)
         self.index_keys = None
         self.index_position_ids = None
         self.index_offset = 0
+
+    def _has_qsa_tails(self) -> Optional[list[int]]:
+        t = self._qsa_tail
+        return t if t and any(t) else None
+
+    def _realign_qsa_tails(self) -> None:
+        """Roll KV + indexer banks right by deferred tails (stock finalize)."""
+        t = self._qsa_tail
+        self._qsa_tail = None
+        if not t or not any(t):
+            return
+        max_shift = max(t)
+        kv = self.kv_cache
+        if kv._keys is not None:
+            kv._settle_extracts()
+            width = int(kv._idx)
+            spare = int(kv._keys.shape[0]) - len(t)
+            dtype = kv.left_padding.dtype
+            shifts_kv = mx.array(t + [0] * spare, dtype=dtype)[:, None]
+            kv._keys = _roll_logical_prefix(
+                kv._keys, shifts_kv, width, axis=2, max_shift=max_shift
+            )
+            kv._values = _roll_logical_prefix(
+                kv._values, shifts_kv, width, axis=2, max_shift=max_shift
+            )
+            kv.left_padding = kv.left_padding + mx.array(t, dtype=dtype)
+        if self._index_keys is not None:
+            length = int(self.index_offset)
+            shifts_idx = mx.array(t, dtype=kv.left_padding.dtype)
+            self._index_keys = _roll_logical_prefix(
+                self._index_keys, shifts_idx, length, axis=1, max_shift=max_shift
+            )
+            if self._index_position_ids.ndim == 3:
+                self._index_position_ids = _roll_logical_prefix(
+                    self._index_position_ids,
+                    shifts_idx[None],
+                    length,
+                    axis=2,
+                    max_shift=max_shift,
+                )
+            else:
+                self._index_position_ids = _roll_logical_prefix(
+                    self._index_position_ids,
+                    shifts_idx,
+                    length,
+                    axis=1,
+                    max_shift=max_shift,
+                )
 
     # ``index_keys`` / ``index_position_ids`` behave as plain exact-width
     # attributes. Assigning either from outside (merge, state, cache restore,
@@ -788,6 +856,8 @@ class BatchQSAKVCache:
     # the backing fields instead.
     @property
     def index_keys(self):
+        if not getattr(_QSA_TAIL_STATE, "internal", False) and self._has_qsa_tails():
+            self._realign_qsa_tails()
         keys = self._index_keys
         if keys is None or not self._index_capacity_managed:
             return keys
@@ -795,12 +865,15 @@ class BatchQSAKVCache:
 
     @index_keys.setter
     def index_keys(self, value):
+        self._qsa_tail = None
         self._release_index_capacity()
         self._index_keys = value
         self._pooled_bank = None
 
     @property
     def index_position_ids(self):
+        if not getattr(_QSA_TAIL_STATE, "internal", False) and self._has_qsa_tails():
+            self._realign_qsa_tails()
         positions = self._index_position_ids
         if positions is None or not self._index_capacity_managed:
             return positions
@@ -808,6 +881,7 @@ class BatchQSAKVCache:
 
     @index_position_ids.setter
     def index_position_ids(self, value):
+        self._qsa_tail = None
         self._release_index_capacity()
         self._index_position_ids = value
         self._pooled_bank = None
@@ -835,10 +909,22 @@ class BatchQSAKVCache:
     def keys(self):
         # Parent vector rollback uses this to select prepare/finalize, which
         # restore both the KV rows and their raw QSA indexer positions.
+        if (
+            not getattr(_QSA_TAIL_STATE, "internal", False)
+            and not getattr(qwen35_deferred_realign._state, "internal", False)
+            and self._has_qsa_tails()
+        ):
+            self._realign_qsa_tails()
         return self.kv_cache.keys
 
     @property
     def values(self):
+        if (
+            not getattr(_QSA_TAIL_STATE, "internal", False)
+            and not getattr(qwen35_deferred_realign._state, "internal", False)
+            and self._has_qsa_tails()
+        ):
+            self._realign_qsa_tails()
         return self.kv_cache.values
 
     @property
@@ -855,9 +941,51 @@ class BatchQSAKVCache:
         return self.kv_cache.left_padding
 
     def update_and_fetch(self, keys, values):
-        return self.kv_cache.update_and_fetch(keys, values)
+        t = self._has_qsa_tails()
+        if t is None:
+            return self.kv_cache.update_and_fetch(keys, values)
+        if not getattr(_QSA_TAIL_STATE, "internal", False) or len(t) != int(keys.shape[0]):
+            self._realign_qsa_tails()
+            return self.kv_cache.update_and_fetch(keys, values)
+        kv = self.kv_cache
+        if kv.__dict__.get("_extracts"):
+            kv._settle_extracts()
+        length = int(keys.shape[2])
+        if _early_growth["allowed"] and length < kv.step:
+            kv._grow_early(length)
+        prev = kv._idx
+        width = kv._logical_width()
+        if kv._keys is None or (prev + length) > width:
+            n_steps = (kv.step + length - 1) // kv.step
+            if kv._keys is None:
+                base = 0
+            elif prev % kv.step != 0:
+                base = prev
+            else:
+                base = width
+            kv._grow(keys, values, base, base + n_steps * kv.step)
+        kv.offset += length
+        kv._idx += length
+        for row, tail in enumerate(t):
+            start = prev - tail
+            kv._keys[row : row + 1, :, start : start + length, :] = keys[row : row + 1]
+            kv._values[row : row + 1, :, start : start + length, :] = values[
+                row : row + 1
+            ]
+        rows = slice(kv._rows)
+        return (
+            kv._keys[rows, :, : kv._idx, :],
+            kv._values[rows, :, : kv._idx, :],
+        )
 
     def update_indexer(self, keys: mx.array, position_ids: mx.array):
+        t = self._has_qsa_tails()
+        if t is not None and (
+            not getattr(_QSA_TAIL_STATE, "internal", False)
+            or len(t) != int(keys.shape[0])
+        ):
+            self._realign_qsa_tails()
+            t = None
         cached_keys = self.index_keys
         cached_positions = self.index_position_ids
         if cached_keys is None:
@@ -872,6 +1000,10 @@ class BatchQSAKVCache:
             cached_keys.dtype != keys.dtype
             or cached_positions.dtype != position_ids.dtype
         ):
+            if t is not None:
+                self._realign_qsa_tails()
+                cached_keys = self.index_keys
+                cached_positions = self.index_position_ids
             # concatenate promotes; blocks pooled at the old key dtype differ.
             bank = self._pooled_bank if cached_keys.dtype == keys.dtype else None
             self.index_keys = mx.concatenate([cached_keys, keys], axis=1)
@@ -884,7 +1016,8 @@ class BatchQSAKVCache:
 
         # An append keeps every row's content in place: the bank stays.
         start = int(cached_keys.shape[1])
-        end = start + int(keys.shape[1])
+        length = int(keys.shape[1])
+        end = start + length
         if (
             not self._index_capacity_managed
             or cached_positions.shape[:-1] != self._index_position_ids.shape[:-1]
@@ -903,8 +1036,18 @@ class BatchQSAKVCache:
                 new_keys[:, :start] = cached_keys
                 new_positions[..., :start] = cached_positions
             self._adopt_index_capacity(new_keys, new_positions, start)
-        self._index_keys[:, start:end] = keys
-        self._index_position_ids[..., start:end] = position_ids
+        if t is None:
+            self._index_keys[:, start:end] = keys
+            self._index_position_ids[..., start:end] = position_ids
+        else:
+            for row, tail in enumerate(t):
+                r_start = start - tail
+                self._index_keys[row : row + 1, r_start : r_start + length] = keys[
+                    row : row + 1
+                ]
+                self._index_position_ids[
+                    ..., row : row + 1, r_start : r_start + length
+                ] = position_ids[..., row : row + 1, :]
         self.index_offset = end
         return self.index_keys, self.index_position_ids
 
@@ -927,6 +1070,7 @@ class BatchQSAKVCache:
         *,
         cache_tag=None,
         rows: Optional[list[int]] = None,
+        tails: Optional[list[int]] = None,
     ) -> mx.array:
         """Completed-block bank ``[B, blocks, D]`` of every row (or ``rows``),
         row ``i``'s real tokens starting at column ``paddings[i]``: the blocks
@@ -942,7 +1086,8 @@ class BatchQSAKVCache:
         needed = 0
         for row in range(batch) if rows is None else rows:
             padding = paddings[row]
-            tokens = self.index_offset - padding
+            row_tail = 0 if tails is None else tails[row]
+            tokens = self.index_offset - padding - row_tail
             complete = tokens // compress_ratio
             needed = max(needed, complete)
             # The row only grew since the watermark was set, or a rollback
@@ -1016,6 +1161,38 @@ class BatchQSAKVCache:
                 if tokens:
                     self._pooled_bank.drop_tail(row, tokens)
         right_padding = getattr(self.kv_cache, "_right_padding", None)
+        if (
+            right_padding is not None
+            and dropped is not None
+            and max(dropped) > 0
+            and type(self) is BatchQSAKVCache
+            and self._qsa_tail_ok
+            and self._index_keys is not None
+            and self.kv_cache._keys is not None
+            and getattr(qwen35_deferred_realign._state, "defer", False)
+        ):
+            # Defer the 2+ GB KV + indexer roll into per-row tails; zero-cost
+            # common-tail cancellation keeps min(tail) == 0 every cycle.
+            self.kv_cache.offset = self.kv_cache.offset - right_padding
+            self.kv_cache._right_padding = None
+            prior = self._qsa_tail or [0] * len(dropped)
+            new_tail = [a + b for a, b in zip(prior, dropped)]
+            common = min(new_tail)
+            if common > 0:
+                self.kv_cache._idx = int(self.kv_cache._idx) - common
+                self.index_offset = int(self.index_offset) - common
+                new_tail = [v - common for v in new_tail]
+                if not self._index_capacity_managed:
+                    self._index_keys = self._index_keys[:, : self.index_offset]
+                    self._index_position_ids = self._index_position_ids[
+                        ..., : self.index_offset
+                    ]
+            self._qsa_tail = new_tail if any(new_tail) else None
+            if self._qsa_tail and max(self._qsa_tail) > _QSA_MAX_TAIL:
+                self._realign_qsa_tails()
+            return
+        if self._has_qsa_tails():
+            self._realign_qsa_tails()
         self.kv_cache.finalize()
         if right_padding is None or self.index_keys is None:
             return
@@ -1048,6 +1225,8 @@ class BatchQSAKVCache:
         return self.kv_cache.make_mask(*args, **kwargs)
 
     def filter(self, batch_indices):
+        if self._has_qsa_tails():
+            self._realign_qsa_tails()
         width_before = self.kv_cache._idx
         self.kv_cache.filter(batch_indices)
         # The KV bank drops the common left padding in place or by compacting.
@@ -1140,6 +1319,10 @@ class BatchQSAKVCache:
     def extend(self, other):
         if not isinstance(other, BatchQSAKVCache):
             raise TypeError(f"Cannot extend BatchQSAKVCache with {type(other)}")
+        if self._has_qsa_tails():
+            self._realign_qsa_tails()
+        if other._has_qsa_tails():
+            other._realign_qsa_tails()
 
         for cache in (self, other):
             if (cache.index_keys is None) != (cache.index_position_ids is None):
@@ -1219,6 +1402,8 @@ class BatchQSAKVCache:
         return QSAKVCache()
 
     def extract(self, idx):
+        if self._has_qsa_tails():
+            self._realign_qsa_tails()
         cache = self._new_row_cache()
         base = self.kv_cache.extract(idx)
         cache.keys, cache.values, cache.offset = base.keys, base.values, base.offset
@@ -1242,6 +1427,20 @@ class BatchQSAKVCache:
                 cache.index_position_ids = mx.contiguous(
                     self.index_position_ids[idx : idx + 1, padding : self.index_offset]
                 )
+            bank = self._pooled_bank
+            if (
+                bank is not None
+                and bank.keys is not None
+                and idx < len(bank.blocks)
+                and bank.blocks[idx] > 0
+            ):
+                n_blk = int(bank.blocks[idx])
+                cache._pooled_index_keys = mx.contiguous(
+                    bank.keys[idx : idx + 1, :n_blk]
+                )
+                cache._pooled_index_offset = n_blk
+                cache._pooled_index_ratio = bank.ratio
+                cache._pooled_index_tag = None if bank.tag is None else bank.tag()
         return cache
 
     @classmethod
@@ -1346,6 +1545,52 @@ class BatchQSAKVCache:
             [row[1] for row in padded_rows], axis=position_axis
         )
         out.index_offset = target
+        # Preserve already-pooled indexer blocks so boundary extract+merge does
+        # not force a cold re-pool over tens of thousands of tokens.
+        pooled_ref = next(
+            (
+                r
+                for r in rows
+                if getattr(r, "_pooled_index_keys", None) is not None
+                and getattr(r, "_pooled_index_offset", 0) > 0
+                and getattr(r, "_pooled_index_ratio", None) is not None
+            ),
+            None,
+        )
+        if pooled_ref is not None:
+            ratio = pooled_ref._pooled_index_ratio
+            tag = pooled_ref._pooled_index_tag
+            if all(
+                (
+                    getattr(r, "_pooled_index_keys", None) is None
+                    or (
+                        r._pooled_index_ratio == ratio
+                        and r._pooled_index_tag is tag
+                    )
+                )
+                for r in rows
+            ):
+                blocks = [
+                    int(r._pooled_index_offset)
+                    if getattr(r, "_pooled_index_keys", None) is not None
+                    else 0
+                    for r in rows
+                ]
+                max_blk = max(blocks)
+                if max_blk > 0:
+                    step = out.pooled_bank_step
+                    cap = -(-max_blk // step) * step
+                    dim = pooled_ref._pooled_index_keys.shape[-1]
+                    dtype = pooled_ref._pooled_index_keys.dtype
+                    bank = _BatchPooledBank(len(rows), ratio, tag)
+                    bank.blocks = blocks
+                    bank.tokens = [int(r.offset) for r in rows]
+                    bank_keys = mx.zeros((len(rows), cap, dim), dtype=dtype)
+                    for i, (r, nb) in enumerate(zip(rows, blocks)):
+                        if nb > 0:
+                            bank_keys[i : i + 1, :nb] = r._pooled_index_keys[:, :nb]
+                    bank.keys = bank_keys
+                    out._pooled_bank = bank
         return out
 
     def size(self):
@@ -1358,6 +1603,11 @@ class BatchQSAKVCache:
         return self.kv_cache.is_trimmable()
 
     def trim(self, n):
+        if self._has_qsa_tails() and (
+            not self._index_capacity_managed
+            or self.kv_cache._keys is None
+        ):
+            self._realign_qsa_tails()
         trimmed = self.kv_cache.trim(n)
         self.index_offset = max(0, self.index_offset - trimmed)
         if trimmed and self._pooled_bank is not None:
@@ -1378,6 +1628,8 @@ class BatchQSAKVCache:
 
     @property
     def state(self):
+        if self._has_qsa_tails():
+            self._realign_qsa_tails()
         return (
             self.kv_cache.state,
             (
@@ -3209,9 +3461,14 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and tuple(position_ids.shape[-2:]) == (batch, length)
         ):
             return None
-        index_keys = cache.index_keys
-        index_positions = cache.index_position_ids
-        width = cache.index_offset
+        _QSA_TAIL_STATE.internal = True
+        try:
+            index_keys = cache.index_keys
+            index_positions = cache.index_position_ids
+            width = cache.index_offset
+            tails = cache._has_qsa_tails() if isinstance(cache, BatchQSAKVCache) else None
+        finally:
+            _QSA_TAIL_STATE.internal = False
         if (
             index_keys is None
             or index_positions is None
@@ -3226,7 +3483,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         # Below the crossover every row is plain causal attention, which the
         # dense path already runs without a sparse mask.
         ratio, topk = self.indexer.compress_ratio, self.indexer.block_topk
-        if not any((width - pad + length) // ratio > topk for pad in paddings):
+        row_tails = tails if tails is not None else [0] * batch
+        if not any(
+            (width - pad - tail + length) // ratio > topk
+            for pad, tail in zip(paddings, row_tails)
+        ):
             return None
         return paddings
 
@@ -3254,37 +3515,64 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         batch, length, _ = x.shape
         indexer = self.indexer
         ratio = indexer.compress_ratio
-        projected = (
-            _target_verify_linear(indexer.index_qk_proj, x)
-            if target_verify
-            else indexer.index_qk_proj(x)
-        ).reshape(batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim)
-        index_positions = (
-            position_ids
-            if position_ids is not None
-            else indexer._default_position_ids(batch, cache.offset, length)
-        )
-        cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
-        index_queries = indexer._apply_rope(
-            indexer.q_layernorm(projected[:, :, : indexer.n_heads]).transpose(0, 2, 1, 3),
-            index_positions,
-        )
-        pooled = cache.pooled_indexer_rows(
-            paddings,
-            ratio,
-            indexer.k_layernorm,
-            indexer._apply_rope,
-            cache_tag=indexer,
-        )
+        if type(cache) is BatchQSAKVCache and target_verify:
+            cache._qsa_tail_ok = True
+        stacked_out = None
+        if (
+            target_verify
+            and is_verify_armed()
+            and not _row_exact_verify_armed()
+            and qsa_nax.nax_available()
+        ):
+            stacked_out = self._nax_qkv_index_project(x)
+        if stacked_out is not None:
+            q_proj_output, keys, values, projected = stacked_out
+            projected = projected.reshape(
+                batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim
+            )
+        else:
+            projected = (
+                _target_verify_linear(indexer.index_qk_proj, x)
+                if target_verify
+                else indexer.index_qk_proj(x)
+            ).reshape(batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim)
+            q_proj_output, keys, values = (
+                _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
+                if target_verify
+                else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+            )
 
-        q_proj_output, keys, values = (
-            _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
-            if target_verify
-            else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
-        )
-        queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, keys, values, cache, position_ids, None, None
-        )
+        _QSA_TAIL_STATE.internal = True
+        try:
+            tails = cache._has_qsa_tails() if isinstance(cache, BatchQSAKVCache) else None
+            index_positions = (
+                position_ids
+                if position_ids is not None
+                else indexer._default_position_ids(batch, cache.offset, length)
+            )
+            cache.update_indexer(
+                projected[:, :, indexer.n_heads :].squeeze(2), index_positions
+            )
+            index_queries = indexer._apply_rope(
+                indexer.q_layernorm(projected[:, :, : indexer.n_heads]).transpose(
+                    0, 2, 1, 3
+                ),
+                index_positions,
+            )
+            pooled = cache.pooled_indexer_rows(
+                paddings,
+                ratio,
+                indexer.k_layernorm,
+                indexer._apply_rope,
+                cache_tag=indexer,
+                tails=tails,
+            )
+            queries, keys, values, gate, _ = self._prepare_projected_qkv(
+                q_proj_output, keys, values, cache, position_ids, None, None
+            )
+            width = cache.index_offset
+        finally:
+            _QSA_TAIL_STATE.internal = False
 
         if not isinstance(cache, BatchQSAQuantizedKVCache):
             output = batched_rows_attention(
@@ -3294,10 +3582,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 keys,
                 values,
                 paddings,
-                cache.index_offset,
+                width,
                 compress_ratio=ratio,
                 block_topk=indexer.block_topk,
                 scale=self.scale,
+                tails=tails,
             )
             if output is not None:
                 output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
@@ -3308,9 +3597,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 )
 
         # Each query sees its row's tokens up to itself.
-        width = cache.index_offset
+        row_tails = tails if tails is not None else [0] * batch
         visible = mx.array(
-            [width - pad - length + 1 for pad in paddings], dtype=mx.int32
+            [
+                width - pad - tail - length + 1
+                for pad, tail in zip(paddings, row_tails)
+            ],
+            dtype=mx.int32,
         )[:, None] + mx.arange(length, dtype=mx.int32)[None]
         tokens, valid = batched_causal_block_selection(
             index_queries,

@@ -421,19 +421,42 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         not bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
     ):
         samplers = [bg._resolve_sampler(row) for _, row, _ in rows]
-        lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
-        host_arr = mx.stack(
-            [
-                bg._verify_stochastic(
-                    samplers[index],
-                    lps[index],
-                    state.drafts,
-                    state.draft_accept_lps,
-                    allow_nucleus=not can_batch_predraft,
-                )
-                for index, (_, _, state) in enumerate(rows)
-            ]
-        )
+        sparse_ks = [bg._sparse_top_k(s) for s in samplers]
+        use_sparse = all(bool(sk) for sk in sparse_ks)
+        if use_sparse:
+            lps = None
+            host_arr = mx.stack(
+                [
+                    mx.concatenate(
+                        [
+                            bg._stochastic_verify_tokens_sparse(
+                                samplers[index],
+                                logits[index],
+                                state.drafts,
+                                state.draft_accept_lps,
+                                sparse_ks[index],
+                                normalize=True,
+                            ),
+                            mx.ones((1,), dtype=mx.int32),
+                        ]
+                    )
+                    for index, (_, _, state) in enumerate(rows)
+                ]
+            )
+        else:
+            lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
+            host_arr = mx.stack(
+                [
+                    bg._verify_stochastic(
+                        samplers[index],
+                        lps[index],
+                        state.drafts,
+                        state.draft_accept_lps,
+                        allow_nucleus=not can_batch_predraft,
+                    )
+                    for index, (_, _, state) in enumerate(rows)
+                ]
+            )
         if can_batch_predraft:
             m_arr = host_arr[:, :1]
             anchors = mx.where(
@@ -451,7 +474,11 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         stochastic_results = host_arr.tolist()
         stochastic_results = [
             bg._settled_verify(
-                host, samplers[index], lps[index], state.drafts, state.draft_accept_lps
+                host,
+                samplers[index],
+                None if lps is None else lps[index],
+                state.drafts,
+                state.draft_accept_lps,
             )
             for index, (host, (_, _, state)) in enumerate(zip(stochastic_results, rows))
         ]

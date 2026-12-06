@@ -28,11 +28,13 @@ import math
 
 import mlx.core as mx
 
-from . import qsa_fast
+from . import qsa_fast, qsa_nax
 
 _KERNELS: dict[str, object] = {}
 _SELECT_VALIDATED: set[tuple[int, int, int]] = set()
 _SELECT_FAILED: set[tuple[int, int, int]] = set()
+_NAX_BATCH_DISABLED = False
+_NAX_BATCH_PROVEN = False
 _SCORE_SIMDS = 8  # pooled blocks (simdgroups) per threadgroup
 _SELECT_THREADS = 1024
 _PARTS = 16  # parts of each row's token list, combined in order
@@ -100,6 +102,13 @@ def _select_source() -> str:
     for old, new in (("tokens[", "toks["), ("uint(tail_in[0])", "tail")):
         assert old in epilogue
         epilogue = epilogue.replace(old, new)
+    return _SELECT_PROLOGUE + qsa_fast._DECODE_SELECT_RADIX_CORE + epilogue
+
+
+def _select_blocks_source() -> str:
+    epilogue = qsa_fast._DECODE_SELECT_ROWS_BLOCKS_EPILOGUE
+    assert "blocks + size_t(row) * uint(K)" in epilogue
+    epilogue = epilogue.replace("blocks + size_t(row) * uint(K)", "toks")
     return _SELECT_PROLOGUE + qsa_fast._DECODE_SELECT_RADIX_CORE + epilogue
 
 
@@ -219,21 +228,29 @@ def batched_rows_attention(
     compress_ratio: int,
     block_topk: int,
     scale: float,
+    tails: list[int] | None = None,
 ) -> mx.array | None:
     """QSA attention ``[B, L, H, D]`` of a left-padded batch, or None.
 
     ``index_queries`` ``[B, IH, L, ID]``, ``pooled`` ``[B, >= blocks, ID]``,
     ``queries`` ``[B, H, L, D]``, ``keys``/``values`` ``[B, KVH, width, D]``
-    with sequence ``b`` starting at column ``paddings[b]``. None when a row
-    has at most ``block_topk`` completed blocks (it attends every token) or
-    the shapes are outside the kernels' range.
+    with sequence ``b`` starting at column ``paddings[b]`` and ending at
+    ``width - tails[b]`` (if deferred ragged tails are active). None when a
+    row has at most ``block_topk`` completed blocks (it attends every token)
+    or the shapes are outside the kernels' range.
     """
+    global _NAX_BATCH_DISABLED, _NAX_BATCH_PROVEN
     batch, heads, length, dim = queries.shape
     kv_heads = keys.shape[1]
     gqa = heads // kv_heads
     if dim % 32 or gqa * 32 > 1024 or index_queries.shape[-1] % 32:
         return None
-    key_lens = [width - pad - length + 1 + r for pad in paddings for r in range(length)]
+    row_tails = tails if tails is not None else [0] * batch
+    key_lens = [
+        width - pad - tail - length + 1 + r
+        for pad, tail in zip(paddings, row_tails)
+        for r in range(length)
+    ]
     blocks = [k // compress_ratio for k in key_lens]
     nmax = max(blocks)
     if min(blocks) <= block_topk:
@@ -274,6 +291,60 @@ def batched_rows_attention(
         output_shapes=[(rows, nmax)],
         output_dtypes=[mx.float32],
     )[0]
+
+    use_nax = (
+        not _NAX_BATCH_DISABLED
+        and qsa_nax.nax_available()
+        and queries.dtype == mx.bfloat16
+        and keys.dtype == mx.bfloat16
+        and values.dtype == mx.bfloat16
+        and dim == 256
+        and kv_heads == 2
+        and gqa in (8, 12)
+        and compress_ratio == 4
+        and block_topk == 512
+    )
+    if use_nax:
+        meta_blk = [block_topk]
+        for b_cnt, k_cnt in zip(blocks, key_lens):
+            meta_blk += [b_cnt, k_cnt]
+        sel_blocks = _kernel(
+            "omlx_qwen4_qsa_batch_rows_select_blocks",
+            ["block_scores", "meta"],
+            ["tokens"],
+            _select_blocks_source(),
+            header=qsa_fast._DECODE_SELECT_HEADER,
+        )(
+            inputs=[scores, mx.array(meta_blk, dtype=mx.int32)],
+            template=[("K", block_topk), ("R", compress_ratio), ("PER", per)],
+            grid=(_SELECT_THREADS, rows, 1),
+            threadgroup=(_SELECT_THREADS, 1, 1),
+            output_shapes=[(rows, block_topk)],
+            output_dtypes=[mx.int32],
+        )[0]
+        if signature not in _SELECT_VALIDATED:
+            try:
+                mx.eval(sel_blocks)
+            except ValueError:
+                _SELECT_FAILED.add(signature)
+                return None
+            _SELECT_VALIDATED.add(signature)
+        try:
+            out = qsa_nax.sparse_gqa_attention_batched(
+                queries,
+                keys,
+                values,
+                sel_blocks,
+                paddings,
+                key_lens,
+                scale=scale,
+            )
+            if not _NAX_BATCH_PROVEN:
+                mx.eval(out)
+                _NAX_BATCH_PROVEN = True
+            return out
+        except Exception:
+            _NAX_BATCH_DISABLED = True
 
     selected = block_topk * compress_ratio + compress_ratio - 1
     meta = [selected]
