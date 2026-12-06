@@ -382,6 +382,8 @@ def load_dflash_drafter(
 
 def attach_drafter(language_model: Any, drafter: DFlashDrafter) -> None:
     """Expose the drafter to Lightning MTP through the language model markers."""
+    from ...patches import qwen4_tree_verify
+
     language_model._omlx_drafter = drafter
     language_model._omlx_mtp_decode_enabled = True
     language_model._omlx_mtp_multi_request = not getattr(
@@ -391,6 +393,11 @@ def attach_drafter(language_model: Any, drafter: DFlashDrafter) -> None:
     language_model._omlx_mtp_chain = True
     language_model._omlx_mtp_depth = drafter.depth
     language_model._omlx_mtp_head_clone = False
+    drafter._tree_capable = (
+        drafter.kind == "dflash2"
+        and drafter.block_size >= 3
+        and qwen4_tree_verify.model_supports_tree(language_model)
+    )
 
 
 def detach_drafter(language_model: Any) -> DFlashDrafter | None:

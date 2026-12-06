@@ -9,8 +9,9 @@ import mlx.core as mx
 
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.mlx_lm_mtp import batched_head
+from ...patches.qwen4_tree_verify import DraftTreeSpec
 from ...utils.sampling import top_k_indices
-from .kernels import select_kernel
+from .kernels import select_kernel, select_tree_kernel
 
 
 def greedy_proposals(logits: mx.array) -> mx.array:
@@ -182,7 +183,119 @@ def select_fused(
     ]
 
 
+def select_fused_tree(
+    selector,
+    hidden,
+    logits,
+    anchors,
+    sampler,
+    *,
+    num_nodes: int,
+    post_softcap: float | None = None,
+    valid_vocab_size: int | None = None,
+) -> list[tuple]:
+    """Single-stream (B=1) GPU dynamic 1-checkpoint caterpillar tree builder."""
+    _batch, length, vocab = logits.shape
+    m = int(num_nodes)
+    search_logits = (
+        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+    )
+    candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
+    unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    projected = selector.hidden_projection(hidden)
+    cap = float(post_softcap or 0.0)
+    if sampler is None:
+        params = mx.array([0.0, 0.0, 0.0, 0.0, cap], dtype=mx.float32)
+    else:
+        params = mx.array(
+            [
+                float(getattr(sampler, "temp", 1.0) or 1.0),
+                float(getattr(sampler, "top_p", 0.0) or 0.0),
+                float(int(getattr(sampler, "top_k", 0) or 0)),
+                float(getattr(sampler, "min_p", 0.0) or 0.0),
+                cap,
+            ],
+            dtype=mx.float32,
+        )
+    pcb = selector.predecessor_codebook.weight
+    (
+        tokens,
+        parent,
+        depth,
+        first_child,
+        next_sib,
+        dfs_node,
+        dfs_op,
+        gdn_anc,
+        ple_anc,
+        tree_mask_bits,
+        node_cand_ids,
+        node_logq,
+    ) = select_tree_kernel()(
+        inputs=[
+            candidates[0],
+            unary[0],
+            projected[0],
+            anchors.reshape(-1)[:1].astype(mx.int32),
+            pcb,
+            selector.successor_codebook.weight,
+            params,
+            mx.random.uniform(shape=(m,), dtype=mx.float32),
+        ],
+        template=[("P", length), ("M", m), ("R", pcb.shape[-1])],
+        grid=(32 * selector.top_k, 1, 1),
+        threadgroup=(32 * selector.top_k, 1, 1),
+        output_shapes=[
+            (m,),
+            (m,),
+            (m,),
+            (m,),
+            (m,),
+            (m,),
+            (m,),
+            (m, 3),
+            (m, 4),
+            (m,),
+            (m, selector.top_k),
+            (m, selector.top_k),
+        ],
+        output_dtypes=[
+            mx.int32,
+            mx.int32,
+            mx.int32,
+            mx.int32,
+            mx.int32,
+            mx.int32,
+            mx.int32,
+            mx.int32,
+            mx.int32,
+            mx.uint32,
+            mx.int32,
+            mx.float32,
+        ],
+    )
+    tree = DraftTreeSpec(
+        num_nodes=m,
+        tokens=tokens,
+        parent=parent,
+        depth=depth,
+        first_child=first_child,
+        next_sib=next_sib,
+        dfs_node=dfs_node,
+        dfs_op=dfs_op,
+        gdn_anc=gdn_anc,
+        ple_anc=ple_anc,
+        tree_mask_bits=tree_mask_bits,
+        node_cand_ids=node_cand_ids if sampler is not None else None,
+        node_logq=node_logq if sampler is not None else None,
+        vocab_size=vocab,
+    )
+    return [(tokens[1:].reshape(1, -1), tree)]
+
+
 def q_arrays(accept_lps) -> list:
+    if isinstance(accept_lps, DraftTreeSpec):
+        return accept_lps.arrays()
     if isinstance(accept_lps, bg.SparseDraftQ):
         return accept_lps.arrays()
     return list(accept_lps)

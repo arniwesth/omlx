@@ -223,6 +223,61 @@ _DECODE_SELECT_SCORES_ROWS_PROLOGUE = r"""
     }
 """
 
+_DECODE_SELECT_SCORES_ROWS_TREE_PROLOGUE = r"""
+    constexpr uint TG = 1024;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint rows = uint(iq_shape[2]);
+    const uint past = uint(past_len[0]);
+    const uint past_complete = past / uint(R);
+    const uint key_tokens = past + uint(node_depth[row]) + 1u;
+    const uint n = key_tokens / uint(R);
+    const uint tail = key_tokens - n * uint(R);
+    const uint n_last = past + rows;
+    const float div = divisor[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup float tq[H * D_IDX];
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup uint sg_counts[PER][TG / 32];
+
+    for (uint idx = tid; idx < uint(H * D_IDX); idx += TG) {
+        const uint h = idx / uint(D_IDX);
+        const uint d = idx % uint(D_IDX);
+        tq[idx] = float(iq[(h * rows + row) * uint(D_IDX) + d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint keys[PER];
+    for (uint j = 0; j < PER; ++j) {
+        const uint e = j * TG + tid;
+        if (e < n) {
+            float acc[H];
+            for (uint h = 0; h < H; ++h) {
+                acc[h] = 0.0f;
+            }
+            const device T* kp = (e < past_complete)
+                ? (pk + size_t(e) * uint(D_IDX))
+                : (local_pk + (size_t(row) * 2u + size_t(e - past_complete)) * uint(D_IDX));
+            for (uint d = 0; d < uint(D_IDX); ++d) {
+                const float kv = float(kp[d]);
+                for (uint h = 0; h < H; ++h) {
+                    acc[h] += kv * tq[h * uint(D_IDX) + d];
+                }
+            }
+            float total = 0.0f;
+            for (uint h = 0; h < H; ++h) {
+                const float v = acc[h];
+                total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
+            }
+            keys[j] = qsa_order_key(metal::precise::divide(total, div));
+        } else {
+            keys[j] = 0u;
+        }
+    }
+"""
+
 _DECODE_SELECT_RADIX_CORE = r"""
     // Radix-select the K-th largest key, eight bits per pass from the top:
     // `prefix` holds the decided high bits, `remaining` how many of the keys
@@ -888,6 +943,116 @@ def decode_block_selection_scores_blocks(
         past_array = mx.array([past_len], dtype=mx.int32)
         result = kernel(
             inputs=[index_queries, pooled_keys, _select_divisor(head_dim), past_array],
+            template=[
+                ("T", index_queries.dtype),
+                ("H", heads),
+                ("D_IDX", head_dim),
+                ("K", block_topk),
+                ("R", compress_ratio),
+                ("PER", per_thread),
+            ],
+            grid=(_DECODE_SELECT_THREADS, rows, 1),
+            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
+            output_shapes=[(1, rows, block_topk)],
+            output_dtypes=[mx.int32],
+        )[0]
+        if signature not in _DECODE_SELECT_VALIDATED:
+            mx.eval(result)
+            _DECODE_SELECT_VALIDATED.add(signature)
+        return result
+    except Exception as error:
+        _DECODE_SELECT_FAILED[signature] = str(error)
+        return None
+
+
+def decode_block_selection_scores_blocks_tree(
+    index_queries: mx.array,
+    pooled_keys: mx.array,
+    local_pooled_keys: mx.array,
+    node_depth: mx.array,
+    *,
+    head_dim: int,
+    past_len: int,
+    compress_ratio: int,
+    block_topk: int,
+) -> mx.array | None:
+    """Tree-aware variant of ``decode_block_selection_scores_blocks``.
+
+    Each tree node ``row`` sees ``past_complete = past_len // compress_ratio``
+    shared committed blocks in ``pooled_keys`` plus up to 2 per-node local
+    blocks in ``local_pooled_keys`` ``[rows, 2, head_dim]`` formed along its
+    ancestor path, up to ``n = (past_len + node_depth[row] + 1) // compress_ratio``.
+    """
+    if _DECODE_SELECT_DISABLED:
+        return None
+    if (
+        index_queries.ndim != 4
+        or pooled_keys.ndim != 3
+        or local_pooled_keys.ndim != 3
+        or index_queries.shape[0] != 1
+        or pooled_keys.shape[0] != 1
+        or index_queries.dtype not in (mx.bfloat16, mx.float16)
+        or pooled_keys.dtype != index_queries.dtype
+        or local_pooled_keys.dtype != index_queries.dtype
+        or index_queries.shape[3] != head_dim
+        or pooled_keys.shape[2] != head_dim
+        or local_pooled_keys.shape[1] != 2
+        or local_pooled_keys.shape[2] != head_dim
+        or compress_ratio <= 0
+    ):
+        return None
+    heads = int(index_queries.shape[1])
+    rows = int(index_queries.shape[2])
+    if (
+        not 1 <= rows <= 32
+        or int(local_pooled_keys.shape[0]) != rows
+        or heads * head_dim * 4 > _DECODE_SELECT_MAX_TQ_BYTES
+    ):
+        return None
+    past_complete = past_len // compress_ratio
+    min_blocks = (past_len + 1) // compress_ratio
+    # Max local complete blocks any node of depth <= rows - 1 can form is past_complete + 2.
+    need_blocks = past_complete + 2
+    if not 0 < block_topk < min_blocks or int(pooled_keys.shape[1]) < past_complete:
+        return None
+    per_thread = _select_per_thread(need_blocks)
+    if per_thread is None:
+        return None
+    signature = (
+        "scores_blocks_rows_tree",
+        index_queries.dtype,
+        heads,
+        head_dim,
+        block_topk,
+        compress_ratio,
+        per_thread,
+    )
+    if signature in _DECODE_SELECT_FAILED:
+        return None
+    try:
+        kernel = _DECODE_SELECT_KERNELS.get("scores_blocks_rows_tree")
+        if kernel is None:
+            kernel = mx.fast.metal_kernel(
+                name="omlx_qwen4_qsa_decode_score_select_blocks_tree",
+                input_names=["iq", "pk", "local_pk", "node_depth", "divisor", "past_len"],
+                output_names=["blocks"],
+                header=_DECODE_SELECT_HEADER,
+                source=_DECODE_SELECT_SCORES_ROWS_TREE_PROLOGUE
+                + _DECODE_SELECT_RADIX_CORE
+                + _DECODE_SELECT_ROWS_BLOCKS_EPILOGUE,
+                ensure_row_contiguous=True,
+            )
+            _DECODE_SELECT_KERNELS["scores_blocks_rows_tree"] = kernel
+        past_array = mx.array([past_len], dtype=mx.int32)
+        result = kernel(
+            inputs=[
+                index_queries,
+                pooled_keys,
+                local_pooled_keys,
+                node_depth.astype(mx.int32),
+                _select_divisor(head_dim),
+                past_array,
+            ],
             template=[
                 ("T", index_queries.dtype),
                 ("H", heads),
@@ -1984,6 +2149,64 @@ def nax_sparse_gqa_verify(
             keys,
             values,
             selected_blocks,
+            q_offset=q_offset,
+            scale=scale,
+            gate_q=gate_q,
+        )
+        if not _NAX_QSA_MAIN_PROVEN:
+            mx.eval(output)
+            _NAX_QSA_MAIN_PROVEN = True
+        return output
+    except Exception:
+        _NAX_QSA_MAIN_DISABLED = True
+        return None
+
+
+def nax_sparse_gqa_verify_tree(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    selected_blocks: mx.array,
+    node_depth: mx.array,
+    local_krow: mx.array,
+    *,
+    q_offset: int,
+    scale: float | None = None,
+    gate_q: mx.array | None = None,
+) -> mx.array | None:
+    """Tree-aware Metal 4 NAX Split-K sparse GQA main attention for verify trees."""
+    global _NAX_QSA_MAIN_DISABLED, _NAX_QSA_MAIN_PROVEN
+    if _NAX_QSA_MAIN_DISABLED or not qsa_nax.nax_available():
+        return None
+    if (
+        queries.ndim != 4
+        or queries.shape[0] != 1
+        or queries.shape[1] not in _SPARSE_GQA_QUERY_HEADS
+        or queries.shape[2] < 1
+        or queries.shape[-1] != 256
+        or not isinstance(keys, mx.array)
+        or keys.ndim != 4
+        or values.shape != keys.shape
+        or keys.shape[0] != 1
+        or keys.shape[1] != 2
+        or keys.shape[-1] != 256
+        or queries.dtype != mx.bfloat16
+        or keys.dtype != mx.bfloat16
+        or values.dtype != mx.bfloat16
+        or selected_blocks.ndim != 3
+        or selected_blocks.shape != (1, queries.shape[2], 512)
+        or q_offset < 0
+        or q_offset + queries.shape[2] > keys.shape[2]
+    ):
+        return None
+    try:
+        output = qsa_nax.sparse_gqa_attention_tree(
+            queries,
+            keys,
+            values,
+            selected_blocks,
+            node_depth,
+            local_krow,
             q_offset=q_offset,
             scale=scale,
             gate_q=gate_q,

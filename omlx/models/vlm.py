@@ -213,6 +213,14 @@ class VLMModelAdapter(nn.Module):
             block_size,
         )
 
+    def rollback_speculative_tree_cache(self, caches, gdn_states, win_path, block_size):
+        return self._language_model.rollback_speculative_tree_cache(
+            caches,
+            gdn_states,
+            win_path,
+            block_size,
+        )
+
     # Runtime family patches use this marker to avoid installing an older,
     # model-specific copy of the same adapter plumbing.
     _omlx_mtp_adapter_patched = True

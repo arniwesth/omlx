@@ -42,7 +42,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
-from . import qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
+from . import qwen35_gdn_verify_fused, qwen35_verify_qmm, qwen4_tree_verify, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_nax_available, is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
@@ -52,6 +52,7 @@ logger = logging.getLogger(__name__)
 _PATCHED = False
 _ENGAGED_LOGGED = False
 _KERNEL = None
+_TREE_KERNEL = None
 _QK_SCALE_CACHE: dict = {}
 _QWEN4_DECODE_KERNEL = None
 _QWEN4_NORM_GATE_KERNEL = None
@@ -764,6 +765,92 @@ _QWEN4_VERIFY_STATES_WRITE = """
 """
 
 
+_TREE_SOURCE = """
+    uint lane = thread_position_in_threadgroup.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint logical_head = threadgroup_position_in_grid.z;
+    constexpr uint q_heads = uint(HK);
+    constexpr uint k_head_base = uint(HK);
+    constexpr uint v_head_base = 2 * uint(HK);
+    bool is_q = logical_head < q_heads;
+    bool is_k = logical_head >= k_head_base && logical_head < v_head_base;
+    uint head = is_q ? logical_head
+               : (is_k ? logical_head - k_head_base : logical_head - v_head_base);
+    uint channel_base = is_q ? head * uint(DK)
+                       : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
+                               : 2 * uint(HK) * uint(DK) + head * uint(DV));
+    int anc0 = gdn_anc[row * 3 + 0];
+    int anc1 = gdn_anc[row * 3 + 1];
+    int anc2 = gdn_anc[row * 3 + 2];
+    T activated[4];
+    float sumsq = 0.0f;
+    T l2acc = T(0);
+    for (uint i = 0; i < 4; ++i) {
+        uint channel = channel_base + lane * 4 + i;
+        const T x0 = anc0 < 0
+            ? conv_state[uint(3 + anc0) * uint(C) + channel]
+            : qkv[uint(anc0) * uint(C_STRIDE) + channel];
+        const T x1 = anc1 < 0
+            ? conv_state[uint(3 + anc1) * uint(C) + channel]
+            : qkv[uint(anc1) * uint(C_STRIDE) + channel];
+        const T x2 = anc2 < 0
+            ? conv_state[uint(3 + anc2) * uint(C) + channel]
+            : qkv[uint(anc2) * uint(C_STRIDE) + channel];
+        const T x3 = qkv[row * uint(C_STRIDE) + channel];
+        float acc = float(x0) * float(conv_w[channel * 4 + 0])
+                  + float(x1) * float(conv_w[channel * 4 + 1])
+                  + float(x2) * float(conv_w[channel * 4 + 2])
+                  + float(x3) * float(conv_w[channel * 4 + 3]);
+        const T conv = T(acc);
+        const auto sy = 1 / (1 + metal::precise::exp(metal::abs(conv)));
+        const T act = conv * T((conv < T(0)) ? sy : 1 - sy);
+        activated[i] = act;
+        if (L2) {
+            const T sqv = T(float(act) * float(act));
+            l2acc = T(float(l2acc) + float(sqv));
+        } else {
+            float value = float(act);
+            sumsq += value * value;
+        }
+    }
+    if (is_q || is_k) {
+        uint out_base = (row * uint(HK) + head) * uint(DK) + lane * 4;
+        if (L2) {
+            float tv = omlx_l2_row_sum(l2acc);
+            const T eps = T(float(T(tv)) + float(T(1e-6f)));
+            const T inv = T(metal::precise::rsqrt(float(eps)));
+            for (uint i = 0; i < 4; ++i) {
+                const T l2 = T(float(activated[i]) * float(inv));
+                const T value = is_q ? T(float(l2) * float(q_scale)) : l2;
+                if (is_q) {
+                    q_out[out_base + i] = value;
+                } else {
+                    k_out[out_base + i] = value;
+                }
+            }
+        } else {
+            sumsq = simd_sum(sumsq);
+            float inv = metal::precise::rsqrt(sumsq / float(DK) + 1e-6f / float(DK));
+            const T scale = is_q ? q_scale : k_scale;
+            for (uint i = 0; i < 4; ++i) {
+                const T rms = T(1) * T(float(activated[i]) * inv);
+                const T value = scale * rms;
+                if (is_q) {
+                    q_out[out_base + i] = value;
+                } else {
+                    k_out[out_base + i] = value;
+                }
+            }
+        }
+    } else {
+        uint out_base = (row * uint(HV) + head) * uint(DV) + lane * 4;
+        for (uint i = 0; i < 4; ++i) {
+            v_out[out_base + i] = activated[i];
+        }
+    }
+"""
+
+
 def _kernel():
     global _KERNEL
     if _KERNEL is None:
@@ -775,6 +862,51 @@ def _kernel():
             source=_SOURCE,
         )
     return _KERNEL
+
+
+def _tree_kernel():
+    global _TREE_KERNEL
+    if _TREE_KERNEL is None:
+        _TREE_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen35_gdn_prework_tree",
+            input_names=["qkv", "conv_state", "conv_w", "q_scale", "k_scale", "gdn_anc"],
+            output_names=["q_out", "k_out", "v_out"],
+            header=_L2_SUM_HEADER,
+            source=_TREE_SOURCE,
+        )
+    return _TREE_KERNEL
+
+
+def gdn_prework_fused_tree(
+    qkv, conv_state, conv_w, q_scale, k_scale, gdn_anc, hk, hv, dk, dv, l2=False, c_dim=None
+):
+    """Tree-structured fused GDN prework for ``B=1`` verify trees."""
+    s_len = qkv.shape[1]
+    c_stride = qkv.shape[2]
+    c_out = c_stride if c_dim is None else int(c_dim)
+    q_out, k_out, v_out = _tree_kernel()(
+        inputs=[qkv, conv_state, conv_w, q_scale, k_scale, gdn_anc.astype(mx.int32)],
+        template=[
+            ("T", qkv.dtype),
+            ("HK", hk),
+            ("HV", hv),
+            ("DK", dk),
+            ("DV", dv),
+            ("C", c_out),
+            ("C_STRIDE", c_stride),
+            ("S", s_len),
+            ("L2", 1 if l2 else 0),
+        ],
+        grid=(32, s_len, 2 * hk + hv),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (1, s_len, hk, dk),
+            (1, s_len, hk, dk),
+            (1, s_len, hv, dv),
+        ],
+        output_dtypes=[qkv.dtype] * 3,
+    )
+    return q_out, k_out, v_out, conv_state
 
 
 def gdn_prework_fused(
@@ -2220,6 +2352,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             and cache.lengths is None
             and 1 <= length <= _QWEN4_VERIFY_MAX_ROWS
             and (length == 1 or is_row_exact_armed())
+            and qwen4_tree_verify.get_active_tree() is None
         ):
             plan = _qwen4_verify_plan(layer)
             # plan[2] is conv_w, which holds the layer's compute dtype.
@@ -2355,19 +2488,41 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                 )
             _QK_SCALE_CACHE[scale_key] = scales_pair
         q_scale, k_scale = scales_pair
-        q, k, v, conv_state = gdn_prework_fused(
-            proj_3d if proj_3d is not None else mixed_qkv,
-            cache[0],
-            layer.conv1d.weight,
-            q_scale,
-            k_scale,
-            layer.num_k_heads,
-            layer.num_v_heads,
-            layer.head_k_dim,
-            layer.head_v_dim,
-            l2=l2_norm,
-            c_dim=layer.conv_dim if proj_3d is not None else None,
+        active_tree = qwen4_tree_verify.get_active_tree()
+        use_tree = (
+            active_tree is not None
+            and inputs.shape[0] == 1
+            and length == active_tree.num_nodes
         )
+        if use_tree:
+            q, k, v, conv_state = gdn_prework_fused_tree(
+                proj_3d if proj_3d is not None else mixed_qkv,
+                cache[0],
+                layer.conv1d.weight,
+                q_scale,
+                k_scale,
+                active_tree.gdn_anc,
+                layer.num_k_heads,
+                layer.num_v_heads,
+                layer.head_k_dim,
+                layer.head_v_dim,
+                l2=l2_norm,
+                c_dim=layer.conv_dim if proj_3d is not None else None,
+            )
+        else:
+            q, k, v, conv_state = gdn_prework_fused(
+                proj_3d if proj_3d is not None else mixed_qkv,
+                cache[0],
+                layer.conv1d.weight,
+                q_scale,
+                k_scale,
+                layer.num_k_heads,
+                layer.num_v_heads,
+                layer.head_k_dim,
+                layer.head_v_dim,
+                l2=l2_norm,
+                c_dim=layer.conv_dim if proj_3d is not None else None,
+            )
         fused = qwen35_gdn_verify_fused.fused_eligible(layer, q, cache, length)
         # The stock recording keeps an fp32 state per position and row each cycle.
         replayed = not fused and qwen35_gdn_verify_fused.replay_eligible(
@@ -2380,7 +2535,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                 cache[0],
                 mixed_qkv,
                 layer.conv_kernel_size - 1,
-                final=conv_state,
+                final=None if use_tree else conv_state,
             )
         else:
             conv_input = mx.concatenate([cache[0], mixed_qkv], axis=1)
@@ -2400,6 +2555,9 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     (proj_3d, split_indices[0], split_indices[1], split_indices[2])
                     if proj_3d is not None
                     else None
+                ),
+                tree_dfs=(
+                    (active_tree.dfs_node, active_tree.dfs_op) if use_tree else None
                 ),
             )
         elif replayed:

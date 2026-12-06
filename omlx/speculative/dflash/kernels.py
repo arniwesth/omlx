@@ -180,6 +180,435 @@ def select_kernel():
     return _SELECT_KERNEL
 
 
+# Single-stream (B=1) dynamic 1-checkpoint caterpillar tree builder for Qwen4 Front D.
+# Grid: (32 * 16, 1, 1), TG: (32 * 16, 1, 1) — all 16 simdgroups score a newly spawned
+# node's 16 candidates in parallel; simdgroup 0 expands best-first up to M nodes
+# (parent[t] < t, parent[1] = 0, max_branch = 3, side branches strictly linear),
+# draws without-replacement siblings, and emits exact DFS + conv1d + QSA mask tables.
+_SELECT_TREE_SOURCE = r"""
+    constexpr int C = 16;
+    constexpr int MAX_M = 16;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+
+    threadgroup float tg_scores[MAX_M][C];
+    threadgroup float tg_qcal[MAX_M][C];
+    threadgroup float tg_qmax[MAX_M];
+    threadgroup int tg_tok[MAX_M];
+    threadgroup int tg_par[MAX_M];
+    threadgroup int tg_dep[MAX_M];
+    threadgroup int tg_nch[MAX_M];
+    threadgroup int tg_spine[MAX_M];
+    threadgroup int tg_fc[MAX_M];
+    threadgroup int tg_lc[MAX_M];
+    threadgroup int tg_ns[MAX_M];
+    threadgroup uint tg_used[MAX_M];
+    threadgroup float tg_reach[MAX_M];
+    threadgroup int tg_score_u;
+    threadgroup int tg_score_d;
+    threadgroup int tg_score_tok;
+    threadgroup int tg_best_u;
+    threadgroup float tg_best_gain;
+    threadgroup int tg_chain[MAX_M];
+
+    const float temp = params[0];
+    const int top_k = int(params[2]);
+    const float min_p = params[3];
+    const float post_softcap = params[4];
+
+    // 1. Initialize root node 0
+    if (sg == 0 && lane == 0) {
+        tg_tok[0] = anchor[0];
+        tg_par[0] = -1;
+        tg_dep[0] = 0;
+        tg_nch[0] = 0;
+        tg_spine[0] = 1;
+        tg_fc[0] = -1;
+        tg_lc[0] = -1;
+        tg_ns[0] = -1;
+        tg_used[0] = 0u;
+        tg_reach[0] = 1.0f;
+        tg_score_u = 0;
+        tg_score_d = 0;
+        tg_score_tok = anchor[0];
+    }
+    if (sg == 0 && lane < C) {
+        node_cand_ids[int(lane)] = 0;
+        node_logq[int(lane)] = -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Score root node 0's 16 candidates at depth 0 across all 16 simdgroups
+    {
+        const int pred = tg_score_tok;
+        const int cid = cand[int(sg)];
+        auto pc = pcb + long(pred) * R;
+        auto sc = scb + long(cid) * R;
+        auto pj = proj;
+        float acc = 0.0f;
+        for (int i = 0; i < R / 32; ++i) {
+            int d_idx = int(lane) + i * 32;
+            acc += float(pc[d_idx]) * float(pj[d_idx]) * float(sc[d_idx]);
+        }
+        acc = simd_sum(acc);
+        if (lane == 0) {
+            float score = float(unary[int(sg)]) + acc;
+            if (post_softcap > 0.0f) {
+                score = post_softcap * tanh(score / post_softcap);
+            }
+            tg_scores[0][sg] = score;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Compute calibrated base probabilities tg_qcal[0] and tg_qmax[0]
+    if (sg == 0) {
+        const bool live = int(lane) < C;
+        const float q_t = (temp > 0.0f) ? temp : 0.70f;
+        const float q_temp = 0.70f * q_t;
+        const float s_cal = live ? (tg_scores[0][lane] / q_temp) : -INFINITY;
+        const float sm0 = simd_max(s_cal);
+        float lp = live
+            ? (s_cal - sm0 - log(simd_sum(live ? exp(s_cal - sm0) : 0.0f)))
+            : -INFINITY;
+        if (temp > 0.0f && top_k > 0 && top_k < C) {
+            int greater = 0;
+            for (int j = 0; j < C; ++j) {
+                greater += (simd_shuffle(lp, ushort(j)) > lp) ? 1 : 0;
+            }
+            if (greater >= top_k) {
+                lp = -INFINITY;
+            }
+        }
+        const float mp_base = (temp > 0.0f) ? min_p : 0.03f;
+        const float q_min_p = mp_base > 0.03f ? (mp_base < 0.08f ? mp_base : 0.08f) : 0.03f;
+        const float floor_ = simd_max(lp) + log(q_min_p);
+        if (lp < floor_) {
+            lp = -INFINITY;
+        }
+        const float sm = simd_max(lp);
+        const float e = (lp == -INFINITY) ? 0.0f : exp(lp - sm);
+        const float total = simd_sum(e);
+        const float pr = (total > 0.0f) ? (e / total) : 0.0f;
+        const float qm = simd_max(live ? pr : 0.0f);
+        if (live) {
+            tg_qcal[0][lane] = pr;
+        }
+        if (lane == 0) {
+            tg_qmax[0] = qm;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Iteratively spawn nodes nid = 1 .. M - 1 in best-first topological order
+    for (int nid = 1; nid < M; ++nid) {
+        if (sg == 0) {
+            if (lane == 0) {
+                float best_prio = -1.0f;
+                int best_u = -1;
+                for (int u = 0; u < nid; ++u) {
+                    const int d = tg_dep[u];
+                    if (d >= P) continue;
+                    const int k_sib = tg_nch[u];
+                    if (tg_spine[u] == 0 && k_sib >= 1) continue;  // 1-checkpoint caterpillar
+                    if (k_sib >= 3) continue;                      // max_branch = 3
+                    const uint used_u = tg_used[u];
+                    float best_rem = 0.0f;
+                    float rem_mass = 0.0f;
+                    for (int c = 0; c < C; ++c) {
+                        if (((used_u >> c) & 1u) == 0u) {
+                            float qc = tg_qcal[u][c];
+                            rem_mass += qc;
+                            if (qc > best_rem) best_rem = qc;
+                        }
+                    }
+                    if (best_rem <= 1e-5f || rem_mass <= 1e-6f) continue;
+                    const float qm = tg_qmax[u];
+                    const float excess = (qm > 0.85f) ? ((qm - 0.85f) / 0.15f) : 0.0f;
+                    const float base_dec = 0.90f + 0.08f * excess;
+                    float dec = 1.0f;
+                    for (int dd = 0; dd < d; ++dd) dec *= base_dec;
+                    float gain;
+                    if (temp <= 0.0f) {
+                        gain = tg_reach[u] * best_rem * dec;
+                    } else {
+                        const float a1_raw = (0.25f + 0.72f * qm) * dec;
+                        const float a1 = (a1_raw < 0.97f) ? a1_raw : 0.97f;
+                        if (k_sib == 0) {
+                            gain = tg_reach[u] * a1;
+                        } else {
+                            const float sib_pow = (k_sib == 1) ? 1.0f : 0.55f;
+                            gain = tg_reach[u] * (1.0f - a1) * sib_pow * (best_rem / rem_mass);
+                        }
+                    }
+                    if (gain > best_prio) {
+                        best_prio = gain;
+                        best_u = u;
+                    }
+                }
+                if (best_u < 0) {
+                    // Fallback: extend primary spine tip (guaranteed depth < P since nid <= P)
+                    for (int u = nid - 1; u >= 0; --u) {
+                        if (tg_dep[u] < P && tg_nch[u] == 0) {
+                            best_u = u;
+                            best_prio = 1e-6f;
+                            break;
+                        }
+                    }
+                }
+                tg_best_u = best_u;
+                tg_best_gain = (best_prio > 0.0f) ? best_prio : 1e-6f;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            const int u = tg_best_u;
+            const int d = tg_dep[u];
+            const int k_sib = tg_nch[u];
+            const uint used_u = tg_used[u];
+            const bool live = int(lane) < C;
+            const bool avail = live && (((used_u >> lane) & 1u) == 0u);
+            const float s_raw = avail ? tg_scores[u][lane] : -INFINITY;
+
+            int pick = 0;
+            float q_out = -INFINITY;
+            if (temp <= 0.0f) {
+                const float mx_s = simd_max(s_raw);
+                pick = simd_min((avail && s_raw == mx_s) ? int(lane) : C);
+                if (pick >= C) {
+                    pick = simd_min(avail ? int(lane) : C);
+                }
+                q_out = (int(lane) == pick) ? 0.0f : -INFINITY;
+            } else {
+                const float q_temp = 0.70f * temp;
+                const float s_cal = avail ? (s_raw / q_temp) : -INFINITY;
+                const float sm0 = simd_max(s_cal);
+                float lp = avail
+                    ? (s_cal - sm0 - log(simd_sum(avail ? exp(s_cal - sm0) : 0.0f)))
+                    : -INFINITY;
+                if (k_sib == 0 && top_k > 0 && top_k < C) {
+                    int greater = 0;
+                    for (int j = 0; j < C; ++j) {
+                        greater += (simd_shuffle(lp, ushort(j)) > lp) ? 1 : 0;
+                    }
+                    if (greater >= top_k) {
+                        lp = -INFINITY;
+                    }
+                }
+                const float q_min_p = min_p > 0.03f ? (min_p < 0.08f ? min_p : 0.08f) : 0.03f;
+                const float floor_ = simd_max(lp) + log(q_min_p);
+                if (lp < floor_) {
+                    lp = -INFINITY;
+                }
+                const float sm = simd_max(lp);
+                const float e = (lp == -INFINITY) ? 0.0f : exp(lp - sm);
+                const float total = simd_sum(e);
+                q_out = (lp == -INFINITY) ? -INFINITY : (lp - sm - log(total));
+                const float cdf = simd_prefix_inclusive_sum(e) / total;
+                const float u_rand = uniforms[nid];
+                const int first = simd_min((e > 0.0f && cdf > u_rand) ? int(lane) : C);
+                const int last = simd_max(e > 0.0f ? int(lane) : -1);
+                pick = (first < C) ? first : last;
+            }
+
+            if (live) {
+                node_cand_ids[nid * C + int(lane)] = cand[d * C + int(lane)];
+                node_logq[nid * C + int(lane)] = q_out;
+            }
+            if (lane == 0) {
+                const int tok = cand[d * C + pick];
+                tg_tok[nid] = tok;
+                tg_par[nid] = u;
+                tg_dep[nid] = d + 1;
+                tg_nch[nid] = 0;
+                tg_spine[nid] = (tg_spine[u] != 0 && k_sib == 0) ? 1 : 0;
+                tg_fc[nid] = -1;
+                tg_lc[nid] = -1;
+                tg_ns[nid] = -1;
+                tg_used[nid] = 0u;
+                tg_reach[nid] = tg_best_gain;
+
+                if (tg_fc[u] < 0) {
+                    tg_fc[u] = nid;
+                } else {
+                    tg_ns[tg_lc[u]] = nid;
+                }
+                tg_lc[u] = nid;
+                tg_nch[u] = k_sib + 1;
+                tg_used[u] = used_u | (1u << uint(pick));
+
+                if (nid < M - 1 && (d + 1) < P) {
+                    tg_score_u = nid;
+                    tg_score_d = d + 1;
+                    tg_score_tok = tok;
+                } else {
+                    tg_score_u = -1;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Score newly spawned node su's 16 candidates across all 16 simdgroups (if needed)
+        const int su = tg_score_u;
+        if (su >= 0) {
+            const int sd = tg_score_d;
+            const int pred = tg_score_tok;
+            const int cid = cand[sd * C + int(sg)];
+            auto pc = pcb + long(pred) * R;
+            auto sc = scb + long(cid) * R;
+            auto pj = proj + long(sd) * R;
+            float acc = 0.0f;
+            for (int i = 0; i < R / 32; ++i) {
+                int d_idx = int(lane) + i * 32;
+                acc += float(pc[d_idx]) * float(pj[d_idx]) * float(sc[d_idx]);
+            }
+            acc = simd_sum(acc);
+            if (lane == 0) {
+                float score = float(unary[sd * C + int(sg)]) + acc;
+                if (post_softcap > 0.0f) {
+                    score = post_softcap * tanh(score / post_softcap);
+                }
+                tg_scores[su][sg] = score;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg == 0) {
+                const bool live = int(lane) < C;
+                const float q_t = (temp > 0.0f) ? temp : 0.70f;
+                const float q_temp = 0.70f * q_t;
+                const float s_cal = live ? (tg_scores[su][lane] / q_temp) : -INFINITY;
+                const float sm0 = simd_max(s_cal);
+                float lp = live
+                    ? (s_cal - sm0 - log(simd_sum(live ? exp(s_cal - sm0) : 0.0f)))
+                    : -INFINITY;
+                if (temp > 0.0f && top_k > 0 && top_k < C) {
+                    int greater = 0;
+                    for (int j = 0; j < C; ++j) {
+                        greater += (simd_shuffle(lp, ushort(j)) > lp) ? 1 : 0;
+                    }
+                    if (greater >= top_k) {
+                        lp = -INFINITY;
+                    }
+                }
+                const float mp_base = (temp > 0.0f) ? min_p : 0.03f;
+                const float q_min_p = mp_base > 0.03f ? (mp_base < 0.08f ? mp_base : 0.08f) : 0.03f;
+                const float floor_ = simd_max(lp) + log(q_min_p);
+                if (lp < floor_) {
+                    lp = -INFINITY;
+                }
+                const float sm = simd_max(lp);
+                const float e = (lp == -INFINITY) ? 0.0f : exp(lp - sm);
+                const float total = simd_sum(e);
+                const float pr = (total > 0.0f) ? (e / total) : 0.0f;
+                const float qm = simd_max(live ? pr : 0.0f);
+                if (live) {
+                    tg_qcal[su][lane] = pr;
+                }
+                if (lane == 0) {
+                    tg_qmax[su] = qm;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // 3. Write tree structure, spine-last 1-checkpoint caterpillar DFS, and ancestor tables
+    if (sg == 0 && lane == 0) {
+        for (int i = 0; i < M; ++i) {
+            tokens[i] = tg_tok[i];
+            parent[i] = tg_par[i];
+            depth[i] = tg_dep[i];
+            first_child[i] = tg_fc[i];
+            next_sib[i] = tg_ns[i];
+        }
+        int dfs_idx = 0;
+        int cur = 0;
+        bool need_restore = false;
+        while (cur >= 0) {
+            int fc = tg_fc[cur];
+            int side = (fc >= 0) ? tg_ns[fc] : -1;
+            bool has_sides = (side >= 0);
+            int op = (need_restore ? 2 : 0) | (has_sides ? 1 : 0);
+            dfs_node[dfs_idx] = cur;
+            dfs_op[dfs_idx] = op;
+            ++dfs_idx;
+            if (has_sides) {
+                int sr = side;
+                while (sr >= 0) {
+                    int s = sr;
+                    bool first_in_side = true;
+                    while (s >= 0) {
+                        dfs_node[dfs_idx] = s;
+                        dfs_op[dfs_idx] = first_in_side ? 2 : 0;
+                        ++dfs_idx;
+                        first_in_side = false;
+                        s = tg_fc[s];
+                    }
+                    sr = tg_ns[sr];
+                }
+                need_restore = true;
+            } else {
+                need_restore = false;
+            }
+            cur = fc;
+        }
+        for (int i = 0; i < M; ++i) {
+            int d = tg_dep[i];
+            int x = i;
+            uint bits = 0u;
+            for (int step = d; step >= 0; --step) {
+                tg_chain[step] = x;
+                bits |= (1u << uint(x));
+                x = tg_par[x];
+            }
+            tree_mask_bits[i] = bits;
+            gdn_anc[i * 3 + 0] = (d >= 3) ? tg_chain[d - 3] : (d - 3);
+            gdn_anc[i * 3 + 1] = (d >= 2) ? tg_chain[d - 2] : (d - 2);
+            gdn_anc[i * 3 + 2] = (d >= 1) ? tg_chain[d - 1] : (d - 1);
+            ple_anc[i * 4 + 0] = (d >= 9) ? tg_chain[d - 9] : (d - 9);
+            ple_anc[i * 4 + 1] = (d >= 6) ? tg_chain[d - 6] : (d - 6);
+            ple_anc[i * 4 + 2] = (d >= 3) ? tg_chain[d - 3] : (d - 3);
+            ple_anc[i * 4 + 3] = tg_chain[d];
+        }
+    }
+"""
+_SELECT_TREE_KERNEL = None
+
+
+def select_tree_kernel():
+    global _SELECT_TREE_KERNEL
+    if _SELECT_TREE_KERNEL is None:
+        _SELECT_TREE_KERNEL = mx.fast.metal_kernel(
+            name="omlx_dflash2_select_tree",
+            input_names=[
+                "cand",
+                "unary",
+                "proj",
+                "anchor",
+                "pcb",
+                "scb",
+                "params",
+                "uniforms",
+            ],
+            output_names=[
+                "tokens",
+                "parent",
+                "depth",
+                "first_child",
+                "next_sib",
+                "dfs_node",
+                "dfs_op",
+                "gdn_anc",
+                "ple_anc",
+                "tree_mask_bits",
+                "node_cand_ids",
+                "node_logq",
+            ],
+            source=_SELECT_TREE_SOURCE,
+            ensure_row_contiguous=True,
+        )
+    return _SELECT_TREE_KERNEL
+
+
 _RING_ATTN_NAX_HEADER = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;

@@ -13,6 +13,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...patches import qwen4_tree_verify
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from . import kernels, selection, variants
@@ -171,6 +172,8 @@ class DFlashDrafter:
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
+        # Enabled by attach_drafter when the target supports GPU tree verify (Qwen4 NAX).
+        self._tree_capable = False
 
     @property
     def window(self) -> int:
@@ -212,6 +215,23 @@ class DFlashDrafter:
 
     def _commit_proposals(self, state, tokens, accept_lps) -> None:
         """Hand the row its drafts and their draft distributions."""
+        if isinstance(accept_lps, qwen4_tree_verify.DraftTreeSpec):
+            tree = accept_lps
+            state.draft_tree = tree
+            state.drafts = tree.tokens[1:].reshape(-1).astype(mx.uint32)
+            state.draft_lps = []
+            state.draft_accept_lps = (
+                bg.SparseDraftQ(
+                    tree.node_cand_ids[1:],
+                    tree.node_logq[1:],
+                    tree.vocab_size,
+                )
+                if tree.node_cand_ids is not None and tree.node_logq is not None
+                else []
+            )
+            state.block_drafts = state.drafts
+            return
+        state.draft_tree = None
         if isinstance(tokens, list):
             # DSpark keeps one lazy token per position; only the prefix the
             # row's depth controller verifies next is evaluated.
@@ -1021,15 +1041,35 @@ class DFlashDrafter:
         elif selector is not None and selection.fused_select_eligible(
             selector, draft_hidden
         ):
-            proposals = selection.select_fused(
-                selector,
-                draft_hidden,
-                logits,
-                anchors,
-                samplers,
-                post_softcap=self.post_softcap,
-                valid_vocab_size=self.valid_vocab_size,
-            )
+            tree_nodes = 0
+            if (
+                batch == 1
+                and self._tree_capable
+                and qwen4_tree_verify.is_tree_verify_enabled()
+            ):
+                verify_next = self._proposal_count(rows[0][0])
+                tree_nodes = min(int(draft_hidden.shape[1]) + 1, verify_next + 1)
+            if tree_nodes >= 3:
+                proposals = selection.select_fused_tree(
+                    selector,
+                    draft_hidden,
+                    logits,
+                    anchors,
+                    samplers[0],
+                    num_nodes=tree_nodes,
+                    post_softcap=self.post_softcap,
+                    valid_vocab_size=self.valid_vocab_size,
+                )
+            else:
+                proposals = selection.select_fused(
+                    selector,
+                    draft_hidden,
+                    logits,
+                    anchors,
+                    samplers,
+                    post_softcap=self.post_softcap,
+                    valid_vocab_size=self.valid_vocab_size,
+                )
         elif all(sampler is None for sampler in samplers):
             if selector is not None:
                 search_logits = (
