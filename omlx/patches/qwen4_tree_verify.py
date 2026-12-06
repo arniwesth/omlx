@@ -151,7 +151,12 @@ def model_supports_tree(model: Any) -> bool:
         return False
 
 
-def qsa_tree_cache_safe(prompt_cache: Optional[list[Any]], num_nodes: int) -> bool:
+def qsa_tree_cache_safe(
+    prompt_cache: Optional[list[Any]],
+    num_nodes: int,
+    *,
+    rollback_slack: int = 0,
+) -> bool:
     """True when ``prompt_cache`` is a clean singleton Qwen4 cache outside the 4-token QSA transition.
 
     Guards:
@@ -159,11 +164,13 @@ def qsa_tree_cache_safe(prompt_cache: Optional[list[Any]], num_nodes: int) -> bo
       surviving a shrunk multi-row batch).
     - All GDN ``ArraysCache`` layers must have ``lengths is None``.
     - ``past_len`` must stay either in dense QSA (``past_len + num_nodes <= 2048``) or
-      fully in sparse QSA (``(past_len + 1) // 4 > 512``), avoiding the 4-token
-      ``[2044..2047]`` crossover where neither NAX tree arm is eligible.
+      fully in sparse QSA (``(past_len - rollback_slack + 1) // 4 > 512``), avoiding
+      the 4-token ``[2044..2047]`` crossover where neither NAX tree arm is eligible
+      (including pre-rollback ``predraft`` windows when ``rollback_slack > 0``).
     """
     if not prompt_cache:
         return False
+    slack = max(0, int(rollback_slack))
     saw_qsa = False
     for c in prompt_cache:
         if c is None:
@@ -176,10 +183,57 @@ def qsa_tree_cache_safe(prompt_cache: Optional[list[Any]], num_nodes: int) -> bo
             off = getattr(c, "offset", None)
             if not isinstance(off, int):
                 return False
-            if not (off + num_nodes <= 2048 or (off + 1) // 4 > 512):
+            if not (off + num_nodes <= 2048 or (off - slack + 1) // 4 > 512):
                 return False
             saw_qsa = True
     return saw_qsa
+
+
+def unwrap_singleton_qsa_batch_cache(prompt_cache: Optional[list[Any]]) -> bool:
+    """Restore a shrunk 1-row ``BatchQSAKVCache`` back to singleton ``QSAKVCache``.
+
+    When a multi-row batch shrinks back to one surviving sequence (e.g. after a
+    brief ``late-join-handoff`` with a title/summary request), ``BatchQSAKVCache.filter``
+    drops the survivor's left padding and keeps a 1-row ``BatchQSAKVCache`` wrapper.
+    Extracting row 0 restores native singleton ``QSAKVCache`` (preserving
+    ``_pooled_index_keys``) so Front D tree verify and singleton QSA fast paths
+    re-engage immediately. Subsequent ``extend()`` calls transparently re-wrap via
+    ``_to_batched_cache_layer`` -> ``QSAKVCache.to_batch([0])``.
+    """
+    if not isinstance(prompt_cache, list) or not prompt_cache:
+        return False
+    unwrapped_any = False
+    for i, c in enumerate(prompt_cache):
+        if c is None:
+            continue
+        cname = type(c).__name__
+        if cname == "BatchQSAKVCache":
+            kv = getattr(c, "kv_cache", None)
+            off = getattr(kv, "offset", None) if kv is not None else None
+            if off is None or int(getattr(off, "size", 0)) != 1:
+                continue
+            unwrapped = c.extract(0)
+            arrays = [
+                a
+                for a in (
+                    getattr(unwrapped, "keys", None),
+                    getattr(unwrapped, "values", None),
+                    getattr(unwrapped, "_index_keys", None),
+                    getattr(unwrapped, "_index_position_ids", None),
+                    getattr(unwrapped, "_pooled_index_keys", None),
+                )
+                if isinstance(a, mx.array)
+            ]
+            if arrays:
+                mx.eval(*arrays)
+            prompt_cache[i] = unwrapped
+            del c
+            unwrapped_any = True
+        elif cname == "ArraysCache":
+            lp = getattr(c, "left_padding", None)
+            if isinstance(lp, mx.array) and int(lp.size) == 1 and int(lp.item()) == 0:
+                c.left_padding = None
+    return unwrapped_any
 
 
 # ---------------------------------------------------------------------------

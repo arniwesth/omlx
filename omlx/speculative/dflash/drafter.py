@@ -543,7 +543,12 @@ class DFlashDrafter:
         started = time.perf_counter()
         set_verify_qmm_armed(True)
         try:
-            proposals = self._draft_batched(rows)
+            tree_gen_batch = jobs[0][0] if len(jobs) == 1 else None
+            proposals = self._draft_batched(
+                rows,
+                tree_gen_batch=tree_gen_batch,
+                tree_rollback_slack=0,
+            )
         finally:
             set_verify_qmm_armed(False)
         for (state, *_), (tokens, accept_lps) in zip(rows, proposals):
@@ -606,8 +611,18 @@ class DFlashDrafter:
             unfed_list.append(unfed)
         set_verify_qmm_armed(True)
         try:
+            tree_gen_batch = items[0][0] if len(items) == 1 else None
+            tree_rollback_slack = (
+                max(0, int(items[0][2][0].shape[1]) - 1)
+                if len(items) == 1 and items[0][2]
+                else 0
+            )
             proposals = self._draft_batched(
-                draft_rows, counts=counts, commit=False
+                draft_rows,
+                counts=counts,
+                commit=False,
+                tree_gen_batch=tree_gen_batch,
+                tree_rollback_slack=tree_rollback_slack,
             )
         finally:
             set_verify_qmm_armed(False)
@@ -716,7 +731,48 @@ class DFlashDrafter:
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
         return self._cohort
 
-    def _draft_batched(self, rows: Sequence[tuple], counts=None, commit=True):
+    def _tree_eligible_for_batch(
+        self, gen_batch: Any, num_nodes: int, *, rollback_slack: int = 0
+    ) -> bool:
+        """True only when the next singleton verify cycle can execute tree verify.
+
+        Prevents drafting a tree that ``_run_verify_cycle_chain`` would have to
+        clip down to ``k = 1`` (e.g. during the 4-token ``[2044..2047]`` QSA
+        crossover, with logit processors, distributed followers, or a non-singleton
+        ``BatchQSAKVCache``) — falling back instead to a full linear block.
+        """
+        if gen_batch is None or not qwen4_tree_verify.is_tree_verify_enabled():
+            return False
+        if bg._proc_list(gen_batch) is not None:
+            return False
+        model = getattr(gen_batch, "model", None)
+        if bg._cluster_mtp(model) is not None:
+            return False
+        has_rollback = any(
+            callable(getattr(cand, "rollback_speculative_tree_cache", None))
+            for cand in (
+                model,
+                getattr(model, "_language_model", None),
+                getattr(model, "language_model", None),
+            )
+        )
+        if not has_rollback:
+            return False
+        return qwen4_tree_verify.qsa_tree_cache_safe(
+            getattr(gen_batch, "prompt_cache", None),
+            num_nodes,
+            rollback_slack=rollback_slack,
+        )
+
+    def _draft_batched(
+        self,
+        rows: Sequence[tuple],
+        counts=None,
+        commit=True,
+        *,
+        tree_gen_batch=None,
+        tree_rollback_slack: int = 0,
+    ):
         """One draft forward for every row; mirrors DFlashAttention rowwise math.
 
         ``counts`` optionally gives each row's committed context rows as a lazy
@@ -1048,7 +1104,13 @@ class DFlashDrafter:
                 and qwen4_tree_verify.is_tree_verify_enabled()
             ):
                 verify_next = self._proposal_count(rows[0][0])
-                tree_nodes = min(int(draft_hidden.shape[1]) + 1, verify_next + 1)
+                cand_nodes = min(int(draft_hidden.shape[1]) + 1, verify_next + 1)
+                if cand_nodes >= 3 and self._tree_eligible_for_batch(
+                    tree_gen_batch,
+                    cand_nodes,
+                    rollback_slack=tree_rollback_slack,
+                ):
+                    tree_nodes = cand_nodes
             if tree_nodes >= 3:
                 proposals = selection.select_fused_tree(
                     selector,
