@@ -4452,6 +4452,98 @@ def _stochastic_verify_tokens_sparse(
     return _verify_on_support(ids, logp, drafts, draft_accept_lps)
 
 
+_BLOCK_VERIFY_FWD_KERNEL = None
+_BLOCK_VERIFY_BWD_KERNEL = None
+
+
+def _block_verify_kernels():
+    global _BLOCK_VERIFY_FWD_KERNEL, _BLOCK_VERIFY_BWD_KERNEL
+    if _BLOCK_VERIFY_FWD_KERNEL is None:
+        import mlx.core as mx
+
+        _BLOCK_VERIFY_FWD_KERNEL = mx.fast.metal_kernel(
+            name="omlx_block_verify_fwd",
+            input_names=["p_at", "q_at"],
+            output_names=["r_prev", "r_last"],
+            source="""
+                float log_r = 0.0f;
+                for (int j = 0; j < K; ++j) {
+                    r_prev[j] = exp(log_r);
+                    float pa = p_at[j];
+                    float qa = q_at[j];
+                    if (isfinite(pa) && isfinite(qa)) {
+                        log_r = min(0.0f, log_r + (pa - qa));
+                    } else {
+                        log_r = -INFINITY;
+                    }
+                }
+                r_last[0] = exp(log_r);
+            """,
+        )
+        _BLOCK_VERIFY_BWD_KERNEL = mx.fast.metal_kernel(
+            name="omlx_block_verify_bwd",
+            input_names=["r_prev", "r_last", "z", "u"],
+            output_names=["m_out"],
+            source="""
+                int m = (u[K - 1] < r_last[0]) ? K : -1;
+                if (m < 0) {
+                    for (int j = K - 1; j >= 1; --j) {
+                        float zj = z[j];
+                        float denom = (1.0f - r_prev[j]) + zj;
+                        float lam = (zj > 0.0f && denom > 0.0f) ? (zj / denom) : 0.0f;
+                        if (u[j - 1] < lam) {
+                            m = j;
+                            break;
+                        }
+                    }
+                }
+                m_out[0] = (m < 0) ? 0 : m;
+            """,
+        )
+    return _BLOCK_VERIFY_FWD_KERNEL, _BLOCK_VERIFY_BWD_KERNEL
+
+
+def _block_verify_step(p_at, q_at, p_sup, q_sup):
+    """Exact provably-optimal stateless Block Verification (Sun et al., NeurIPS 2024).
+
+    Forward cumulative survival ratio:
+        r_prev[0] = 1,  r_cur[j] = min(1, r_prev[j] * p_j(d_j) / q_j(d_j))
+    Scaled residuals on target support (exact because p(z)=0 => max(-q(z),0)=0):
+        w[j] = max(r_prev[j] * p_sup[j] - q_sup[j], 0),  Z[j] = sum(w[j])
+    Backward stop walk:
+        accept m = k with prob r_cur[k - 1];
+        else for j = k - 1 down to 1: stop at m = j with prob Z[j] / (1 - r_prev[j] + Z[j]);
+        else m = 0 (with standard residual w[0] = max(p_sup[0] - q_sup[0], 0)).
+    """
+    import mlx.core as mx
+
+    k = int(p_at.shape[0])
+    if k <= 0:
+        return mx.zeros((1,), dtype=mx.int32), p_sup
+    fwd_k, bwd_k = _block_verify_kernels()
+    r_prev, r_last = fwd_k(
+        inputs=[p_at.astype(mx.float32), q_at.astype(mx.float32)],
+        template=[("K", k)],
+        grid=(1, 1, 1),
+        threadgroup=(1, 1, 1),
+        output_shapes=[(k,), (1,)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    res = mx.maximum(r_prev[:, None] * p_sup - q_sup, 0.0)
+    z = res.sum(axis=-1, keepdims=True)
+    res_dist = mx.where(z > 0.0, res, p_sup)
+    u = mx.random.uniform(shape=(k,))
+    (m_arr,) = bwd_k(
+        inputs=[r_prev, r_last, z.reshape(k), u],
+        template=[("K", k)],
+        grid=(1, 1, 1),
+        threadgroup=(1, 1, 1),
+        output_shapes=[(1,)],
+        output_dtypes=[mx.int32],
+    )
+    return m_arr, res_dist
+
+
 def _verify_on_support(ids, logp, drafts, draft_accept_lps):
     """Verify drafts against a target density that is zero outside ``ids``."""
     import mlx.core as mx
@@ -4476,19 +4568,13 @@ def _verify_on_support(ids, logp, drafts, draft_accept_lps):
     else:
         q_rows = mx.stack(draft_accept_lps)  # (k, V)
         q_at = mx.take_along_axis(q_rows, d[:, None], axis=-1).squeeze(-1)
-    ratio = p_at - q_at
-    u = mx.random.uniform(shape=(k,))
-    acc = mx.logical_or(ratio >= 0, mx.log(u) < ratio)
-    m_arr = mx.cumprod(acc.astype(mx.int32)).sum().reshape(1)
     p_sup = mx.exp(logp[:k])
     if isinstance(draft_accept_lps, SparseDraftQ):
         match = ids[:k, :, None] == q_ids[:, None, :]
         q_sup = mx.sum(mx.where(match, mx.exp(q_lp)[:, None, :], 0.0), axis=-1)
     else:
         q_sup = mx.exp(mx.take_along_axis(q_rows, ids[:k], axis=-1).astype(mx.float32))
-    res = mx.maximum(p_sup - q_sup, 0.0)
-    z = res.sum(axis=-1, keepdims=True)
-    res_dist = mx.where(z > 0, res, p_sup)
+    m_arr, res_dist = _block_verify_step(p_at, q_at, p_sup, q_sup)
     res_pos = mx.random.categorical(mx.log(res_dist))
     res_samples = mx.take_along_axis(ids[:k], res_pos[:, None], axis=-1).squeeze(-1)
     bonus_pos = mx.random.categorical(logp[k : k + 1])
@@ -4638,17 +4724,8 @@ def _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps):
     idx = drafts.astype(mx.int32)[:, None]
     p_at = mx.take_along_axis(accept_rows[:k], idx, axis=-1).squeeze(-1)
     q_at = mx.take_along_axis(q_rows, idx, axis=-1).squeeze(-1)
-    ratio = p_at - q_at  # (k,) log acceptance ratios
-    u = mx.random.uniform(shape=(k,))
-    acc = mx.logical_or(ratio >= 0, mx.log(u) < ratio)
-    m_arr = mx.cumprod(acc.astype(mx.int32)).sum().reshape(1)
-    # Residual distributions max(p - q, 0) per draft position. Only the
-    # reject position's sample is used; computing all k keeps the cycle
-    # single-sync and costs a few elementwise vocab ops on GPU.
     p_all = mx.exp(accept_rows[:k])
-    res = mx.maximum(p_all - mx.exp(q_rows), 0.0)
-    z = res.sum(axis=-1, keepdims=True)
-    res_dist = mx.where(z > 0, res, p_all)
+    m_arr, res_dist = _block_verify_step(p_at, q_at, p_all, mx.exp(q_rows))
     res_samples = mx.random.categorical(mx.log(res_dist))  # (k,)
     bonus_tok = (
         sampler(combined_lp[k : k + 1])

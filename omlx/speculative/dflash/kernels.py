@@ -117,9 +117,13 @@ _SELECT_SOURCE = """
             if (temp <= 0.0f) {
                 pick = simd_min((live && s == m) ? int(lane) : C);
             } else {
-                float lp = s - m - log(simd_sum(live ? exp(s - m) : 0.0f));
-                if (!live)
-                    lp = -INFINITY;
+                // Calibrate DFlash2's flatter 16-candidate scores (q_temp = 0.70 * temp)
+                // before applying top_k (< C) and mild min_p in [0.03, 0.08] instead of
+                // premature 16-item top_p clipping.
+                float q_temp = 0.70f * temp;
+                float s_cal = live ? (s / q_temp) : -INFINITY;
+                float sm0 = simd_max(s_cal);
+                float lp = live ? (s_cal - sm0 - log(simd_sum(live ? exp(s_cal - sm0) : 0.0f))) : -INFINITY;
                 if (top_k > 0 && top_k < C) {
                     int greater = 0;
                     for (int j = 0; j < C; ++j)
@@ -127,26 +131,14 @@ _SELECT_SOURCE = """
                     if (greater >= top_k)
                         lp = -INFINITY;
                 }
-                if (top_p > 0.0f && top_p < 1.0f) {
-                    float prefix = 0.0f;
-                    for (int j = 0; j < C; ++j) {
-                        float o = simd_shuffle(lp, ushort(j));
-                        if (o > lp || (o == lp && j < int(lane)))
-                            prefix += exp(o);
-                    }
-                    if (!(prefix < top_p))
-                        lp = -INFINITY;
-                }
-                if (min_p > 0.0f) {
-                    float floor_ = simd_max(lp) + log(min_p);
-                    if (lp < floor_)
-                        lp = -INFINITY;
-                }
-                float scaled = lp / temp;
-                float sm = simd_max(scaled);
-                float e = scaled == -INFINITY ? 0.0f : exp(scaled - sm);
+                float q_min_p = min_p > 0.03f ? (min_p < 0.08f ? min_p : 0.08f) : 0.03f;
+                float floor_ = simd_max(lp) + log(q_min_p);
+                if (lp < floor_)
+                    lp = -INFINITY;
+                float sm = simd_max(lp);
+                float e = lp == -INFINITY ? 0.0f : exp(lp - sm);
                 float total = simd_sum(e);
-                q = scaled == -INFINITY ? -INFINITY : scaled - sm - log(total);
+                q = lp == -INFINITY ? -INFINITY : lp - sm - log(total);
                 float cdf = simd_prefix_inclusive_sum(e) / total;
                 float u = uniforms[row];
                 int first = simd_min((e > 0.0f && cdf > u) ? int(lane) : C);

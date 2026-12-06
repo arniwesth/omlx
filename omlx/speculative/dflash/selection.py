@@ -84,31 +84,21 @@ def sample_candidates(scores: mx.array, sampler) -> tuple[mx.array, mx.array]:
     density is the proposal q that acceptance reads, so the filters only have
     to match the request's in spirit, not bit for bit.
     """
-    lp = scores.astype(mx.float32)
+    temp = float(getattr(sampler, "temp", 1.0) or 1.0)
+    q_temp = 0.70 * temp
+    lp = scores.astype(mx.float32) * (1.0 / q_temp)
     lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
     count = lp.shape[-1]
     top_k = int(getattr(sampler, "top_k", 0) or 0)
-    top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     min_p = float(getattr(sampler, "min_p", 0.0) or 0.0)
-    temp = float(getattr(sampler, "temp", 1.0) or 1.0)
     if 0 < top_k < count:
         kth = mx.sort(lp, axis=-1)[..., count - top_k : count - top_k + 1]
         lp = mx.where(lp >= kth, lp, -float("inf"))
-    if 0.0 < top_p < 1.0:
-        order = mx.argsort(-lp, axis=-1)
-        ranked = mx.take_along_axis(lp, order, axis=-1)
-        probs = mx.exp(ranked)
-        keep = (mx.cumsum(probs, axis=-1) - probs) < top_p
-        keep = mx.put_along_axis(
-            mx.zeros(keep.shape, dtype=mx.bool_), order, keep, axis=-1
-        )
-        lp = mx.where(keep, lp, -float("inf"))
-    if min_p > 0.0:
-        floor = lp.max(axis=-1, keepdims=True) + math.log(min_p)
-        lp = mx.where(lp >= floor, lp, -float("inf"))
-    scaled = lp * (1.0 / temp)
-    pick = mx.random.categorical(scaled)
-    return pick, scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+    q_min_p = min(max(min_p, 0.03), 0.08)
+    floor = lp.max(axis=-1, keepdims=True) + math.log(q_min_p)
+    lp = mx.where(lp >= floor, lp, -float("inf"))
+    pick = mx.random.categorical(lp)
+    return pick, lp - mx.logsumexp(lp, axis=-1, keepdims=True)
 
 
 def fused_select_eligible(selector, hidden) -> bool:
