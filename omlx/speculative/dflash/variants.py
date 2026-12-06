@@ -110,6 +110,29 @@ def project_qkv(attn, x: mx.array, context: mx.array) -> tuple:
             if context.dtype == x.dtype:
                 width = int(context.shape[1])
                 both = mx.concatenate([context, x], axis=1)
+                stacked_kv = stacked_quantized_weights(
+                    (attn.k_proj, attn.v_proj), "_omlx_dflash_kv", dtype=x.dtype
+                )
+                if stacked_kv is not None:
+                    w, sc, bi, offsets, gs, bits, mode = stacked_kv
+                    kv_both = mx.quantized_matmul(
+                        both,
+                        w,
+                        scales=sc,
+                        biases=bi,
+                        transpose=True,
+                        group_size=gs,
+                        bits=bits,
+                        mode=mode,
+                    )
+                    split = offsets[0]
+                    return (
+                        attn.q_proj(x),
+                        kv_both[:, :width, :split],
+                        kv_both[:, :width, split:],
+                        kv_both[:, width:, :split],
+                        kv_both[:, width:, split:],
+                    )
                 k_both = attn.k_proj(both)
                 v_both = attn.v_proj(both)
                 return (
