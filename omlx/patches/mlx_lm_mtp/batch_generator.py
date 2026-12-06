@@ -2856,12 +2856,14 @@ class _DepthController:
         marginal_ms: Optional[float] = None,
         exit_margin: Optional[float] = None,
         seed: Optional["_DepthController"] = None,
+        tree_mode: bool = False,
     ):
         if marginal_ms:
             self.MARGINAL_MS = float(marginal_ms)
         if exit_margin:
             self.EXIT_MARGIN = min(_STD_TAX_MAX, max(1.0, float(exit_margin)))
         self.max_depth = max(1, int(max_depth))
+        self.tree_mode = bool(tree_mode)
         # Start of this MTP run: a park scopes its loop-tax contention check
         # to prefill activity after it (see _arm_std_tax_probe).
         self.started_ts = time.monotonic()
@@ -3068,11 +3070,42 @@ class _DepthController:
         return self.p[j]
 
     def _score(self, d: int) -> float:
-        expected = 1.0
-        run = 1.0
-        for j in range(d):
-            run *= self._p_eff(j)
-            expected += run
+        if not self.tree_mode or d <= 2:
+            expected = 1.0
+            run = 1.0
+            for j in range(d):
+                run *= self._p_eff(j)
+                expected += run
+            return expected / max(1e-6, self._t_est(d))
+        # Tree-aware expected-token value for a 1-checkpoint caterpillar of `d` draft nodes:
+        # extra nodes either extend the spine (`run * p_j`) or fork at depth j to rescue
+        # ~35% (1st alt) / ~18% (2nd alt) of misses (capped by ranked tail probability).
+        p0 = self._p_eff(0)
+        expected = 1.0 + p0
+        pool = []
+        if 1 < self.max_depth:
+            pool.append((p0 * self._p_eff(1), 1, 0, p0, 0))
+        pool.append((min((1.0 - p0) * 0.35, 0.65 * p0), 0, 1, 1.0, 1))
+        for _ in range(d - 1):
+            if not pool:
+                break
+            best_i = max(range(len(pool)), key=lambda i: pool[i][0])
+            gain, dep, kind, reach, sib = pool.pop(best_i)
+            expected += gain
+            if kind == 0:
+                if dep + 1 < self.max_depth:
+                    pool.append((gain * self._p_eff(dep + 1), dep + 1, 0, gain, 0))
+                pd = self._p_eff(dep)
+                pool.append((reach * min((1.0 - pd) * 0.35, 0.65 * pd), dep, 1, reach, 1))
+            elif kind == 1:
+                if dep + 1 < self.max_depth:
+                    pool.append((gain * self._p_eff(dep + 1), dep + 1, 2, gain, 0))
+                if sib == 1:
+                    pd = self._p_eff(dep)
+                    pool.append((reach * min((1.0 - pd) * 0.18, 0.40 * pd), dep, 1, reach, 2))
+            else:
+                if dep + 1 < self.max_depth:
+                    pool.append((gain * self._p_eff(dep + 1), dep + 1, 2, gain, 0))
         return expected / max(1e-6, self._t_est(d))
 
     def _speculation_losing(self) -> bool:
@@ -3740,6 +3773,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
                     marginal_ms=getattr(gen_batch.model, "_omlx_mtp_marginal_ms", None),
                     exit_margin=_effective_loop_tax(gen_batch.model),
                     seed=getattr(gen_batch.model, "_omlx_mtp_depth_seed", None),
+                    tree_mode=bool(getattr(drafter, "_tree_capable", False)),
                 )
                 try:
                     # The next sequence starts from this one's latest estimates.
