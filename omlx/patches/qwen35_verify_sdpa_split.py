@@ -618,6 +618,25 @@ def _gqa_chunk(kv_len: int, kv_heads: int) -> int:
     return 512
 
 
+def _chunked_gqa_causal_sdpa(queries, keys, values, scale):
+    """Chunk wider verify blocks (>8 rows) into 8-row NAX ``_gqa_causal_sdpa`` calls."""
+    q_len = queries.shape[-2]
+    kv_len = keys.shape[-2]
+    chunks = []
+    for start in range(0, q_len, _WIDE_MAX_ROWS):
+        end = min(start + _WIDE_MAX_ROWS, q_len)
+        kv_end = kv_len - (q_len - end)
+        chunks.append(
+            _gqa_causal_sdpa(
+                queries[:, :, start:end, :],
+                keys[:, :, :kv_end, :],
+                values[:, :, :kv_end, :],
+                scale,
+            )
+        )
+    return chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
+
+
 def _gqa_causal_sdpa(queries, keys, values, scale):
     """Causal verify attention for up to eight rows, one pass per KV head."""
     _, heads, q_len, dim = queries.shape
@@ -1015,12 +1034,14 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         # differently.
                         out = row_exact_causal_sdpa(queries, keys, values, scale, limit)
                     elif (
-                        q_len <= _WIDE_MAX_ROWS
-                        and keys.shape[-2] >= _GQA_MIN_KEYS
+                        keys.shape[-2] >= _GQA_MIN_KEYS
                         and queries.shape[1] // keys.shape[1] <= _GQA_MAX_GROUP
                         and _gqa_ready()
                     ):
-                        out = _gqa_causal_sdpa(queries, keys, values, scale)
+                        if q_len <= _WIDE_MAX_ROWS:
+                            out = _gqa_causal_sdpa(queries, keys, values, scale)
+                        else:
+                            out = _chunked_gqa_causal_sdpa(queries, keys, values, scale)
                     elif wide_from <= q_len <= _WIDE_MAX_ROWS and keys.shape[-2] >= 8:
                         out = _wide_causal_sdpa(queries, keys, values, scale)
                     else:

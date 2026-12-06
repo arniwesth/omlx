@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Metal 4 NAX expert-deduplicated + folded-shared MoE verify for Qwen4-35B-A3B.
 
-For non-row-exact verify and batched decode windows (5 <= M <= 32) on Apple M5
+For non-row-exact verify and batched decode windows (4 <= M <= 32) on Apple M5
 NAX GPUs, consecutive tokens and concurrent requests share 49%-70% of routed
 experts plus 100% of the shared expert. Instead of launching M independent
 1-row qmv_fast passes (or falling back to unfused gather_qmm above M=16), this
@@ -37,7 +37,7 @@ from .qwen35_moe_router import TOPK_HEADER, router_gemv
 
 logger = logging.getLogger(__name__)
 
-MIN_ROWS = 5
+MIN_ROWS = 4
 MAX_ROWS = 32
 _DISABLED = False
 _ENGAGED_LOGGED = False

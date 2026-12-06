@@ -932,6 +932,26 @@ def clear_group_sums() -> None:
     _ROUTE_ARMED.sums = None
 
 
+def _stock_qmv_nax(rows: int, K: int, N: int, bits: int, dtype) -> bool:
+    """Shapes served by MLX's native Metal 4 ``qmv_nax`` kernel (M <= 16).
+
+    On M5 NAX GPUs with MLX >= 0.32.5, native ``qmv_nax`` beats ``sg8``,
+    ``mma``, ``vk`` and ``nax_skinny_qmm`` across M=2..16; above M=16 stock
+    MLX switches to its larger prefill tile and ``nax_skinny_qmm`` takes over.
+    """
+    import mlx.core as mx
+
+    return (
+        is_nax_available()
+        and 2 <= int(rows) <= _NAX_MMA_MAX_ROWS
+        and int(bits) in (3, 4, 5, 6, 8)
+        and dtype in (mx.bfloat16, mx.float16)
+        and int(K) >= 1024
+        and int(K) % 128 == 0
+        and int(N) % 32 == 0
+    )
+
+
 def sg8_swiglu_eligible(gate, up, x) -> bool:
     """Gate and up share geometry and quantization, and rows fit sg8."""
     import mlx.nn as nn
@@ -953,6 +973,8 @@ def sg8_swiglu_eligible(gate, up, x) -> bool:
     rows = x.shape[0] * x.shape[1]
     K = x.shape[2]
     N = gate.scales.shape[0]
+    if _stock_qmv_nax(rows, K, N, gate.bits, x.dtype):
+        return False
     return sg8_eligible(rows, K, N, gate.bits, gate.group_size, x.dtype)
 
 
@@ -1225,6 +1247,11 @@ def sg8_group_eligible(linears, x) -> bool:
             and linear.biases.dtype == x.dtype
         ):
             return False
+    if all(
+        _stock_qmv_nax(rows, K, linear.scales.shape[0], linear.bits, x.dtype)
+        for linear in linears
+    ):
+        return False
     return (
         _SG8_MIN_ROWS <= rows <= 8
         and int(first.group_size) in (32, 64, 128)
@@ -1575,7 +1602,7 @@ def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -
         return False
     if b == 8 and gs == 128:
         if m > _NAX_MMA_MAX_ROWS:
-            return False
+            return True
         if n >= 65536 and m >= 6:
             return True
         return m >= nax_skinny_qmm.MIN_ROWS and n >= 4096
@@ -1593,6 +1620,8 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     m1 = _m1_route(rows, K, N, bits, group_size, dtype)
     if m1:
         return m1
+    if _stock_qmv_nax(rows, K, N, bits, dtype):
+        return None
     if sg8_eligible(rows, K, N, bits, group_size, dtype):
         if rows < _SG8_SINGLE_MIN_ROWS_NAX and is_nax_available():
             return None
