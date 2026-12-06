@@ -215,7 +215,7 @@ _NORM_GATE = """
         // Match the installed MLX float32 sigmoid arithmetic.
         float sy = 1 / (1 + SIGMOID_EXP(metal::abs(g)));
         float sig = (g < 0) ? sy : 1 - sy;
-        InT o = static_cast<InT>((g * sig) * static_cast<float>(normed));
+        InT o = static_cast<InT>(GATE_EXPR * static_cast<float>(normed));
         op[i] = o;
         part += float(o);
     }
@@ -427,7 +427,7 @@ _MEGA_BODY = """
             float g = static_cast<float>(zp[i]);
             float sy_g = 1 / (1 + SIGMOID_EXP(metal::abs(g)));
             float sig = (g < 0) ? sy_g : 1 - sy_g;
-            InT o = static_cast<InT>((g * sig) * static_cast<float>(normed));
+            InT o = static_cast<InT>(GATE_EXPR * static_cast<float>(normed));
             op[i] = o;
             part += float(o);
         }
@@ -497,8 +497,22 @@ _MEGA_REPLAY_PARTS = {
 }
 
 
-def _mega_kernel(replay: bool, eps: float):
-    key = ("mega", replay, float(eps))
+def _is_sigmoid_norm(norm) -> bool:
+    return getattr(norm, "activation", "silu") == "sigmoid"
+
+
+def _supported_norm(norm) -> bool:
+    if _NORM_CLASS is not None and isinstance(norm, _NORM_CLASS):
+        return True
+    return (
+        hasattr(norm, "weight")
+        and hasattr(norm, "eps")
+        and getattr(norm, "activation", None) in ("silu", "sigmoid")
+    )
+
+
+def _mega_kernel(replay: bool, eps: float, sigmoid_gate: bool = False):
+    key = ("mega", replay, float(eps), bool(sigmoid_gate))
     kernel = _KERNELS.get(key)
     if kernel is not None:
         return kernel
@@ -511,12 +525,15 @@ def _mega_kernel(replay: bool, eps: float):
         inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
         outputs.append("state_out")
     inputs += ["q", "k", "v", "a", "b", "z", "norm_w"]
-    body = body.replace("SIGMOID_EXP", _sigmoid_exp()).replace(
-        "EPS", f"{float(eps)!r}f"
+    body = (
+        body.replace("SIGMOID_EXP", _sigmoid_exp())
+        .replace("EPS", f"{float(eps)!r}f")
+        .replace("GATE_EXPR", "sig" if sigmoid_gate else "(g * sig)")
     )
     name = (
         "omlx_gdn_verify_mega"
         + ("_replay" if replay else "")
+        + ("_sig" if sigmoid_gate else "")
         + "_eps"
         + f"{eps:.0e}".replace("-", "m")
     )
@@ -531,17 +548,20 @@ def _mega_kernel(replay: bool, eps: float):
     return kernel
 
 
-def _norm_gate_kernel(eps: float):
-    key = ("norm_gate", float(eps))
+def _norm_gate_kernel(eps: float, sigmoid_gate: bool = False):
+    key = ("norm_gate", float(eps), bool(sigmoid_gate))
     kernel = _KERNELS.get(key)
     if kernel is None:
         kernel = mx.fast.metal_kernel(
-            name="omlx_gdn_norm_gate_eps" + f"{eps:.0e}".replace("-", "m"),
+            name="omlx_gdn_norm_gate"
+            + ("_sig" if sigmoid_gate else "")
+            + "_eps"
+            + f"{eps:.0e}".replace("-", "m"),
             input_names=["y", "z", "norm_w"],
             output_names=["out", "xs"],
-            source=_NORM_GATE.replace("EPS", f"{float(eps)!r}f").replace(
-                "SIGMOID_EXP", _sigmoid_exp()
-            ),
+            source=_NORM_GATE.replace("EPS", f"{float(eps)!r}f")
+            .replace("SIGMOID_EXP", _sigmoid_exp())
+            .replace("GATE_EXPR", "sig" if sigmoid_gate else "(g * sig)"),
         )
         _KERNELS[key] = kernel
     return kernel
@@ -582,7 +602,7 @@ def fused_eligible(layer, q, cache, length) -> bool:
     """A replayable block whose stock norm the fused kernel also computes."""
     return (
         replay_eligible(layer, q, cache, length)
-        and isinstance(layer.norm, _NORM_CLASS)
+        and _supported_norm(layer.norm)
         and layer.norm.weight.dtype == q.dtype
         and _sigmoid_exp() is not None
     )
@@ -644,13 +664,16 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         template.append(("P", rows[0].shape[1]))
         output_shapes.append(base.shape)
         output_dtypes.append(mx.float32)
+    sigmoid_gate = _is_sigmoid_norm(layer.norm)
     if (
         length <= 16
         and get_apple_gpu_generation() >= 17
         and batch * geo["Hv"] >= _MEGA_HEADS_PER_CORE * gpu_cores()
     ):
         width = geo["Hv"] * geo["Dv"]
-        out, sums, *final = _mega_kernel(replay, layer.norm.eps)(
+        out, sums, *final = _mega_kernel(
+            replay, layer.norm.eps, sigmoid_gate=sigmoid_gate
+        )(
             inputs=inputs + [q, k, v, a, b, z, layer.norm.weight],
             template=template,
             grid=(32, 8, batch * geo["Hv"]),
@@ -674,7 +697,7 @@ def verify_block(layer, cache, q, k, v, a, b, z):
     )
     rows_total = batch * length * geo["Hv"]
     width = geo["Hv"] * geo["Dv"]
-    out, sums = _norm_gate_kernel(layer.norm.eps)(
+    out, sums = _norm_gate_kernel(layer.norm.eps, sigmoid_gate=sigmoid_gate)(
         inputs=[outs[0], z, layer.norm.weight],
         template=[("InT", q.dtype)],
         grid=(32, rows_total, 1),

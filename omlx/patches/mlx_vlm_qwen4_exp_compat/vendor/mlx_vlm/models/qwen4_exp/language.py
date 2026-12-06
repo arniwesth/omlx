@@ -151,6 +151,8 @@ class _PLESpeculativeState:
     input_ids: mx.array
     conv_state: mx.array
     conv_inputs: mx.array
+    host_history: Optional[np.ndarray] = None
+    host_input_ids: Optional[np.ndarray] = None
 
 
 def configure_mtp_runtime(
@@ -5740,6 +5742,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if not hasattr(self.ngram_embedding, "gather_host"):
             return
         if cache is not None and cache[3] is not None:
+            mirror = getattr(cache, "_qwen4_ple_host_hist", None)
+            if mirror is not None and mirror[0] is cache[3]:
+                mx.async_eval(input_ids)
+                return
             mx.async_eval(input_ids, cache[3])
         else:
             mx.async_eval(input_ids)
@@ -5750,6 +5756,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             return np.full(
                 (tokens.shape[0], self.context_len), self.eos_token_id, dtype=np.int64
             )
+        mirror = getattr(cache, "_qwen4_ple_host_hist", None)
+        if mirror is not None and mirror[0] is cache[3]:
+            return mirror[1]
         return np.asarray(cache[3]).astype(np.int64)
 
     def _call_host(self, input_ids: mx.array, cache: Optional[ArraysCache]):
@@ -5761,15 +5770,19 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         them; hashing on the device would also wait for the layers queued
         before this one (and one more device round trip)."""
         tokens = np.asarray(input_ids).astype(np.int64)
-        history = np.concatenate(
-            [self._host_previous_context(tokens, cache), tokens], axis=-1
-        )
+        prev = self._host_previous_context(tokens, cache)
+        history = np.concatenate([prev, tokens], axis=-1)
         if cache is not None:
             token_history = mx.concatenate(
                 [self._previous_context(input_ids, cache), input_ids.astype(mx.int64)],
                 axis=-1,
             )
             cache.update_window(3, token_history, self.context_len)
+            cache._qwen4_ple_host_hist = (
+                cache[3],
+                history[:, -self.context_len :].copy(),
+            )
+            cache._qwen4_ple_last_host = (prev, tokens)
         indices = self._host_ngram_indices(history, tokens.shape[1])
         embeddings = self.ngram_embedding.gather_host(indices.reshape(-1), indices.shape)
         return embeddings.reshape(*embeddings.shape[:-2], -1)
@@ -5905,16 +5918,19 @@ class Qwen4ExpPLELayer(nn.Module):
             hc_hidden_size,
             group_size=self.hidden_size,
             eps=config.rms_norm_eps,
+            cache_scale=True,
         )
         self.norm_query = Qwen4ExpRMSNorm(
             hc_hidden_size,
             group_size=self.hidden_size,
             eps=config.rms_norm_eps,
+            cache_scale=True,
         )
         self.norm_conv = Qwen4ExpRMSNorm(
             hc_hidden_size,
             group_size=self.hidden_size,
             eps=config.rms_norm_eps,
+            cache_scale=True,
         )
         self.conv_dilation = config.ngram_size
         self.short_conv_state_len = (
@@ -5987,11 +6003,15 @@ class Qwen4ExpPLELayer(nn.Module):
             normed = mx.where(mask[..., None], normed, 0)
         conv_output, conv_state = self._short_conv(normed, cache)
         if history is not None and cache is not None:
+            last_host = getattr(cache, "_qwen4_ple_last_host", None)
+            cache._qwen4_ple_last_host = None
             cache._qwen4_exp_ple_speculative_state = _PLESpeculativeState(
                 history=history,
                 input_ids=input_ids.astype(mx.int64),
                 conv_state=conv_state,
                 conv_inputs=normed,
+                host_history=None if last_host is None else last_host[0],
+                host_input_ids=None if last_host is None else last_host[1],
             )
         return gated_values + conv_output
 
@@ -6595,6 +6615,18 @@ class LanguageModel(Qwen3_5LanguageModel):
         cache[3] = mx.contiguous(
             mx.take_along_axis(history, history_positions, axis=1)
         )
+        if snapshot.host_history is not None and snapshot.host_input_ids is not None:
+            host_hist = np.concatenate(
+                [snapshot.host_history, snapshot.host_input_ids], axis=1
+            )
+            host_rows = np.stack(
+                [
+                    host_hist[b, values[b] + 1 : values[b] + 1 + history_len]
+                    for b in range(batch)
+                ],
+                axis=0,
+            )
+            cache._qwen4_ple_host_hist = (cache[3], host_rows)
 
         state_len = snapshot.conv_state.shape[1]
         if state_len:
