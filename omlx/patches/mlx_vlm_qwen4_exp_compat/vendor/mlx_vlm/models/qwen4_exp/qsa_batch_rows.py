@@ -56,7 +56,7 @@ _SCORE_SOURCE = r"""
         for (int l = 0; l < L; ++l) {
             const int r = b * L + l;
             if (j >= uint(meta[1 + r])) {
-                if (lane == 0) out[r * NMAX + j] = 0.0f;
+                if (lane == 0) out[size_t(r) * NMAX + j] = 0.0f;
                 continue;
             }
             float total = 0.0f;
@@ -68,7 +68,7 @@ _SCORE_SOURCE = r"""
                 for (ushort sn = 16; sn >= 1; sn >>= 1) acc += simd_shuffle_down(acc, sn);
                 total = (metal::isnan(acc) ? acc : (acc > 0.0f ? acc : 0.0f)) + total;
             }
-            if (lane == 0) out[r * NMAX + j] = metal::precise::divide(total, div);
+            if (lane == 0) out[size_t(r) * NMAX + j] = metal::precise::divide(total, div);
         }
     }
 """
@@ -80,8 +80,8 @@ _SELECT_PROLOGUE = r"""
     const uint NMAX = uint(block_scores_shape[1]);
     const uint n = uint(meta[1 + row * 2]);
     const uint tail = uint(meta[2 + row * 2]) - n * uint(R);
-    const device float* scores = block_scores + row * NMAX;
-    device int* toks = tokens + row * uint(meta[0]);
+    const device float* scores = block_scores + size_t(row) * NMAX;
+    device int* toks = tokens + size_t(row) * uint(meta[0]);
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -103,6 +103,66 @@ def _select_source() -> str:
         assert old in epilogue
         epilogue = epilogue.replace(old, new)
     return _SELECT_PROLOGUE + qsa_fast._DECODE_SELECT_RADIX_CORE + epilogue
+
+
+_SELECT_CHUNK_PROLOGUE = r"""
+    // Stage-1 chunked selection over block_scores: [rows, NMAX] FP32.
+    constexpr uint TG = 1024;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint chunk = threadgroup_position_in_grid.z;
+    const uint num_chunks = threadgroups_per_grid.z;
+    const uint NMAX = uint(block_scores_shape[1]);
+    const uint total_n = uint(meta[1 + row * 2]);
+    const uint chunk_start = chunk * (TG * uint(PER));
+    const uint n = (total_n > chunk_start) ? min(TG * uint(PER), total_n - chunk_start) : 0u;
+    const size_t out_off = (size_t(row) * num_chunks + size_t(chunk)) * uint(K);
+    const device float* scores = block_scores + size_t(row) * NMAX;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup uint sg_counts[PER][TG / 32];
+
+    if (n == 0u) {
+        for (uint s = tid; s < uint(K); s += TG) {
+            cand_keys[out_off + s] = 0u;
+            cand_ids[out_off + s] = -1;
+        }
+        return;
+    }
+
+    uint keys[PER];
+    for (uint j = 0; j < PER; ++j) {
+        const uint loc = j * TG + tid;
+        keys[j] = loc < n ? qsa_order_key(scores[chunk_start + loc]) : 0u;
+    }
+
+    if (n <= uint(K)) {
+        for (uint j = 0; j < PER; ++j) {
+            const uint loc = j * TG + tid;
+            if (loc < n) {
+                cand_keys[out_off + loc] = keys[j];
+                cand_ids[out_off + loc] = int(chunk_start + loc);
+            }
+        }
+        for (uint s = tid; s < uint(K); s += TG) {
+            if (s >= n) {
+                cand_keys[out_off + s] = 0u;
+                cand_ids[out_off + s] = -1;
+            }
+        }
+        return;
+    }
+"""
+
+
+def _select_chunk_source() -> str:
+    return (
+        _SELECT_CHUNK_PROLOGUE
+        + qsa_fast._DECODE_SELECT_RADIX_CORE
+        + qsa_fast._DECODE_SELECT_CHUNK_STAGE1_EPILOGUE
+    )
 
 
 def _select_blocks_source() -> str:
@@ -258,8 +318,21 @@ def batched_rows_attention(
     per = 1
     while per * _SELECT_THREADS < nmax:
         per *= 2
-    signature = (block_topk, compress_ratio, per)
-    if per > qsa_fast._DECODE_SELECT_MAX_PER_THREAD or signature in _SELECT_FAILED:
+    use_chunked = per > qsa_fast._DECODE_SELECT_MAX_PER_THREAD
+    if use_chunked:
+        chunk_per = qsa_fast._DECODE_SELECT_CHUNK_PER
+        chunk_blocks = qsa_fast._DECODE_SELECT_CHUNK_BLOCKS
+        num_chunks = (nmax + chunk_blocks - 1) // chunk_blocks
+        merge_per = qsa_fast._select_per_thread(num_chunks * block_topk)
+        if merge_per is None:
+            return None
+        signature = (-block_topk, compress_ratio, merge_per)
+    else:
+        chunk_per = 0
+        num_chunks = 1
+        merge_per = 0
+        signature = (block_topk, compress_ratio, per)
+    if signature in _SELECT_FAILED:
         return None
     rows = batch * length
     index_heads, index_dim = index_queries.shape[1], index_queries.shape[-1]
@@ -292,6 +365,44 @@ def batched_rows_attention(
         output_dtypes=[mx.float32],
     )[0]
 
+    sel_blocks_chunked = None
+    if use_chunked:
+        meta_blk = [block_topk]
+        for b_cnt, k_cnt in zip(blocks, key_lens):
+            meta_blk += [b_cnt, k_cnt]
+        cand_shape = (rows, num_chunks * block_topk)
+        cand_keys, cand_ids = _kernel(
+            "omlx_qwen4_qsa_batch_rows_select_chunk",
+            ["block_scores", "meta"],
+            ["cand_keys", "cand_ids"],
+            _select_chunk_source(),
+            header=qsa_fast._DECODE_SELECT_HEADER,
+        )(
+            inputs=[scores, mx.array(meta_blk, dtype=mx.int32)],
+            template=[("K", block_topk), ("PER", chunk_per)],
+            grid=(_SELECT_THREADS, rows, num_chunks),
+            threadgroup=(_SELECT_THREADS, 1, 1),
+            output_shapes=[cand_shape, cand_shape],
+            output_dtypes=[mx.uint32, mx.int32],
+        )
+        if signature not in _SELECT_VALIDATED:
+            try:
+                mx.eval(cand_keys, cand_ids)
+            except ValueError:
+                _SELECT_FAILED.add(signature)
+                return None
+        sel_blocks_chunked = qsa_fast._decode_block_selection_merge_blocks(
+            cand_keys,
+            cand_ids,
+            block_topk=block_topk,
+            per_thread=merge_per,
+            out_shape=(rows, block_topk),
+        )
+        if sel_blocks_chunked is None:
+            _SELECT_FAILED.add(signature)
+            return None
+        _SELECT_VALIDATED.add(signature)
+
     use_nax = (
         not _NAX_BATCH_DISABLED
         and qsa_nax.nax_available()
@@ -305,30 +416,33 @@ def batched_rows_attention(
         and block_topk == 512
     )
     if use_nax:
-        meta_blk = [block_topk]
-        for b_cnt, k_cnt in zip(blocks, key_lens):
-            meta_blk += [b_cnt, k_cnt]
-        sel_blocks = _kernel(
-            "omlx_qwen4_qsa_batch_rows_select_blocks",
-            ["block_scores", "meta"],
-            ["tokens"],
-            _select_blocks_source(),
-            header=qsa_fast._DECODE_SELECT_HEADER,
-        )(
-            inputs=[scores, mx.array(meta_blk, dtype=mx.int32)],
-            template=[("K", block_topk), ("R", compress_ratio), ("PER", per)],
-            grid=(_SELECT_THREADS, rows, 1),
-            threadgroup=(_SELECT_THREADS, 1, 1),
-            output_shapes=[(rows, block_topk)],
-            output_dtypes=[mx.int32],
-        )[0]
-        if signature not in _SELECT_VALIDATED:
-            try:
-                mx.eval(sel_blocks)
-            except ValueError:
-                _SELECT_FAILED.add(signature)
-                return None
-            _SELECT_VALIDATED.add(signature)
+        if use_chunked:
+            sel_blocks = sel_blocks_chunked
+        else:
+            meta_blk = [block_topk]
+            for b_cnt, k_cnt in zip(blocks, key_lens):
+                meta_blk += [b_cnt, k_cnt]
+            sel_blocks = _kernel(
+                "omlx_qwen4_qsa_batch_rows_select_blocks",
+                ["block_scores", "meta"],
+                ["tokens"],
+                _select_blocks_source(),
+                header=qsa_fast._DECODE_SELECT_HEADER,
+            )(
+                inputs=[scores, mx.array(meta_blk, dtype=mx.int32)],
+                template=[("K", block_topk), ("R", compress_ratio), ("PER", per)],
+                grid=(_SELECT_THREADS, rows, 1),
+                threadgroup=(_SELECT_THREADS, 1, 1),
+                output_shapes=[(rows, block_topk)],
+                output_dtypes=[mx.int32],
+            )[0]
+            if signature not in _SELECT_VALIDATED:
+                try:
+                    mx.eval(sel_blocks)
+                except ValueError:
+                    _SELECT_FAILED.add(signature)
+                    return None
+                _SELECT_VALIDATED.add(signature)
         try:
             out = qsa_nax.sparse_gqa_attention_batched(
                 queries,
@@ -347,32 +461,47 @@ def batched_rows_attention(
             _NAX_BATCH_DISABLED = True
 
     selected = block_topk * compress_ratio + compress_ratio - 1
-    meta = [selected]
-    for b, k in zip(blocks, key_lens):
-        meta += [b, k]
-    tokens = _kernel(
-        "omlx_qwen4_qsa_batch_rows_select",
-        ["block_scores", "meta"],
-        ["tokens"],
-        _select_source(),
-        header=qsa_fast._DECODE_SELECT_HEADER,
-    )(
-        inputs=[scores, mx.array(meta, dtype=mx.int32)],
-        template=[("K", block_topk), ("R", compress_ratio), ("PER", per)],
-        grid=(_SELECT_THREADS, rows, 1),
-        threadgroup=(_SELECT_THREADS, 1, 1),
-        output_shapes=[(rows, selected)],
-        output_dtypes=[mx.int32],
-        init_value=0,
-    )[0]
-    if signature not in _SELECT_VALIDATED:
-        # Metal: register use of larger PER caps some GPUs below 1024 threads.
-        try:
-            mx.eval(tokens)
-        except ValueError:
-            _SELECT_FAILED.add(signature)
-            return None
-        _SELECT_VALIDATED.add(signature)
+    if use_chunked:
+        blk_toks = (
+            sel_blocks_chunked[:, :, None] * compress_ratio
+            + mx.arange(compress_ratio, dtype=mx.int32)
+        ).reshape(rows, block_topk * compress_ratio)
+        tail_width = compress_ratio - 1
+        if tail_width > 0:
+            b_arr = mx.array(blocks, dtype=mx.int32)[:, None]
+            k_arr = mx.array(key_lens, dtype=mx.int32)[:, None]
+            tail = b_arr * compress_ratio + mx.arange(tail_width, dtype=mx.int32)[None, :]
+            tail = mx.where(tail < k_arr, tail, 0)
+            tokens = mx.concatenate([blk_toks, tail], axis=-1)
+        else:
+            tokens = blk_toks
+    else:
+        meta = [selected]
+        for b, k in zip(blocks, key_lens):
+            meta += [b, k]
+        tokens = _kernel(
+            "omlx_qwen4_qsa_batch_rows_select",
+            ["block_scores", "meta"],
+            ["tokens"],
+            _select_source(),
+            header=qsa_fast._DECODE_SELECT_HEADER,
+        )(
+            inputs=[scores, mx.array(meta, dtype=mx.int32)],
+            template=[("K", block_topk), ("R", compress_ratio), ("PER", per)],
+            grid=(_SELECT_THREADS, rows, 1),
+            threadgroup=(_SELECT_THREADS, 1, 1),
+            output_shapes=[(rows, selected)],
+            output_dtypes=[mx.int32],
+            init_value=0,
+        )[0]
+        if signature not in _SELECT_VALIDATED:
+            # Metal: register use of larger PER caps some GPUs below 1024 threads.
+            try:
+                mx.eval(tokens)
+            except ValueError:
+                _SELECT_FAILED.add(signature)
+                return None
+            _SELECT_VALIDATED.add(signature)
     counts = [
         block_topk * compress_ratio + k - b * compress_ratio
         for b, k in zip(blocks, key_lens)

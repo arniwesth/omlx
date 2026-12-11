@@ -80,8 +80,11 @@ def _native_causal_query_chunk(key_tokens: int) -> int:
 # Tests set _DECODE_SELECT_DISABLED to compare against the MLX ops.
 _DECODE_SELECT_DISABLED = False
 _DECODE_SELECT_THREADS = 1024
-# Keys held per thread; larger block banks keep the MLX ops.
+# Keys held per thread in single-stage selection; larger block banks switch
+# to the exact 2-stage chunked radix pipeline below (up to 524,288 blocks / 2M tokens).
 _DECODE_SELECT_MAX_PER_THREAD = 32
+_DECODE_SELECT_CHUNK_PER = 8
+_DECODE_SELECT_CHUNK_BLOCKS = _DECODE_SELECT_THREADS * _DECODE_SELECT_CHUNK_PER
 _DECODE_SELECT_KERNELS: dict[str, object] = {}
 _DECODE_SELECT_VALIDATED: set[tuple] = set()
 # Failed template signatures and their errors. Register use grows with PER, so
@@ -405,6 +408,320 @@ _DECODE_SELECT_ROWS_BLOCKS_EPILOGUE = r"""
         const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
         if (hit) {
             out_row[rank] = int(j * TG + tid);
+        }
+        carry += simd_sum(v);
+    }
+"""
+
+_DECODE_SELECT_SCORES_ROWS_CHUNK_PROLOGUE = r"""
+    constexpr uint TG = 1024;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint rows = uint(iq_shape[2]);
+    const uint chunk = threadgroup_position_in_grid.z;
+    const uint num_chunks = threadgroups_per_grid.z;
+    const uint past = uint(past_len[0]);
+    const uint key_tokens = past + row + 1u;
+    const uint total_n = key_tokens / uint(R);
+    const uint chunk_start = chunk * (TG * uint(PER));
+    const uint n = (total_n > chunk_start) ? min(TG * uint(PER), total_n - chunk_start) : 0u;
+    const size_t out_off = (size_t(row) * num_chunks + size_t(chunk)) * uint(K);
+    const float div = divisor[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup float tq[H * D_IDX];
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup uint sg_counts[PER][TG / 32];
+
+    if (n == 0u) {
+        for (uint s = tid; s < uint(K); s += TG) {
+            cand_keys[out_off + s] = 0u;
+            cand_ids[out_off + s] = -1;
+        }
+        return;
+    }
+
+    for (uint idx = tid; idx < uint(H * D_IDX); idx += TG) {
+        const uint h = idx / uint(D_IDX);
+        const uint d = idx % uint(D_IDX);
+        tq[idx] = float(iq[(h * rows + row) * uint(D_IDX) + d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint keys[PER];
+    for (uint j = 0; j < PER; ++j) {
+        const uint loc = j * TG + tid;
+        if (loc < n) {
+            const uint e = chunk_start + loc;
+            float acc[H];
+            for (uint h = 0; h < H; ++h) {
+                acc[h] = 0.0f;
+            }
+            const device T* kp = pk + size_t(e) * uint(D_IDX);
+            for (uint d = 0; d < uint(D_IDX); ++d) {
+                const float kv = float(kp[d]);
+                for (uint h = 0; h < H; ++h) {
+                    acc[h] += kv * tq[h * uint(D_IDX) + d];
+                }
+            }
+            float total = 0.0f;
+            for (uint h = 0; h < H; ++h) {
+                const float v = acc[h];
+                total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
+            }
+            keys[j] = qsa_order_key(metal::precise::divide(total, div));
+        } else {
+            keys[j] = 0u;
+        }
+    }
+
+    if (n <= uint(K)) {
+        for (uint j = 0; j < PER; ++j) {
+            const uint loc = j * TG + tid;
+            if (loc < n) {
+                cand_keys[out_off + loc] = keys[j];
+                cand_ids[out_off + loc] = int(chunk_start + loc);
+            }
+        }
+        for (uint s = tid; s < uint(K); s += TG) {
+            if (s >= n) {
+                cand_keys[out_off + s] = 0u;
+                cand_ids[out_off + s] = -1;
+            }
+        }
+        return;
+    }
+"""
+
+_DECODE_SELECT_SCORES_ROWS_TREE_CHUNK_PROLOGUE = r"""
+    constexpr uint TG = 1024;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint rows = uint(iq_shape[2]);
+    const uint chunk = threadgroup_position_in_grid.z;
+    const uint num_chunks = threadgroups_per_grid.z;
+    const uint past = uint(past_len[0]);
+    const uint past_complete = past / uint(R);
+    const uint key_tokens = past + uint(node_depth[row]) + 1u;
+    const uint total_n = key_tokens / uint(R);
+    const uint chunk_start = chunk * (TG * uint(PER));
+    const uint n = (total_n > chunk_start) ? min(TG * uint(PER), total_n - chunk_start) : 0u;
+    const size_t out_off = (size_t(row) * num_chunks + size_t(chunk)) * uint(K);
+    const float div = divisor[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup float tq[H * D_IDX];
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup uint sg_counts[PER][TG / 32];
+
+    if (n == 0u) {
+        for (uint s = tid; s < uint(K); s += TG) {
+            cand_keys[out_off + s] = 0u;
+            cand_ids[out_off + s] = -1;
+        }
+        return;
+    }
+
+    for (uint idx = tid; idx < uint(H * D_IDX); idx += TG) {
+        const uint h = idx / uint(D_IDX);
+        const uint d = idx % uint(D_IDX);
+        tq[idx] = float(iq[(h * rows + row) * uint(D_IDX) + d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint keys[PER];
+    for (uint j = 0; j < PER; ++j) {
+        const uint loc = j * TG + tid;
+        if (loc < n) {
+            const uint e = chunk_start + loc;
+            float acc[H];
+            for (uint h = 0; h < H; ++h) {
+                acc[h] = 0.0f;
+            }
+            const device T* kp = (e < past_complete)
+                ? (pk + size_t(e) * uint(D_IDX))
+                : (local_pk + (size_t(row) * 2u + size_t(e - past_complete)) * uint(D_IDX));
+            for (uint d = 0; d < uint(D_IDX); ++d) {
+                const float kv = float(kp[d]);
+                for (uint h = 0; h < H; ++h) {
+                    acc[h] += kv * tq[h * uint(D_IDX) + d];
+                }
+            }
+            float total = 0.0f;
+            for (uint h = 0; h < H; ++h) {
+                const float v = acc[h];
+                total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
+            }
+            keys[j] = qsa_order_key(metal::precise::divide(total, div));
+        } else {
+            keys[j] = 0u;
+        }
+    }
+
+    if (n <= uint(K)) {
+        for (uint j = 0; j < PER; ++j) {
+            const uint loc = j * TG + tid;
+            if (loc < n) {
+                cand_keys[out_off + loc] = keys[j];
+                cand_ids[out_off + loc] = int(chunk_start + loc);
+            }
+        }
+        for (uint s = tid; s < uint(K); s += TG) {
+            if (s >= n) {
+                cand_keys[out_off + s] = 0u;
+                cand_ids[out_off + s] = -1;
+            }
+        }
+        return;
+    }
+"""
+
+_DECODE_SELECT_CHUNK_STAGE1_EPILOGUE = r"""
+    // Emit this chunk's K winning (order_key, global_block_id) pairs in strictly
+    // ascending block_id order so Stage 2 preserves exact global tie-breaking.
+    if (skip != 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < PER; ++j) {
+        const uint simd_hits = simd_sum((hits >> j) & 1u);
+        if (lane == 0) {
+            sg_counts[j][sg] = simd_hits;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint carry = 0;
+    for (uint j = 0; j < PER; ++j) {
+        const uint v = sg_counts[j][lane];
+        const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+        const uint hit = (hits >> j) & 1u;
+        const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
+        if (hit) {
+            cand_keys[out_off + rank] = keys[j];
+            cand_ids[out_off + rank] = int(chunk_start + j * TG + tid);
+        }
+        carry += simd_sum(v);
+    }
+"""
+
+_DECODE_SELECT_MERGE_BLOCKS_SOURCE = r"""
+    // Exact Stage-2 radix merge of per-chunk top-K candidates in ascending block_id
+    // order. Invalid padding slots carry cand_ids == -1 and are excluded via `valid`.
+    constexpr uint TG = 1024;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint m_cand = uint(cand_keys_shape[1]);
+    const device uint* row_keys = cand_keys + size_t(row) * m_cand;
+    const device int* row_ids = cand_ids + size_t(row) * m_cand;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup uint sg_counts[PER][TG / 32];
+
+    uint keys[PER];
+    uint valid = 0u;
+    for (uint j = 0; j < PER; ++j) {
+        const uint e = j * TG + tid;
+        if (e < m_cand && row_ids[e] >= 0) {
+            valid |= 1u << j;
+            keys[j] = row_keys[e];
+        } else {
+            keys[j] = 0u;
+        }
+    }
+
+    uint prefix = 0;
+    uint remaining = K;
+    for (uint pass = 0; pass < 4; ++pass) {
+        const uint shift = 24 - 8 * pass;
+        if (tid < 256) {
+            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < PER; ++j) {
+            if (((valid >> j) & 1u) && (pass == 0 || (keys[j] >> (shift + 8)) == prefix)) {
+                atomic_fetch_add_explicit(
+                    &hist[(keys[j] >> shift) & 255u], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            uint counts[8];
+            uint owned = 0;
+            for (uint j = 0; j < 8; ++j) {
+                counts[j] = atomic_load_explicit(&hist[8 * lane + j], memory_order_relaxed);
+                owned += counts[j];
+            }
+            const uint above = simd_sum(owned) - simd_prefix_inclusive_sum(owned);
+            if (above < remaining && remaining <= above + owned) {
+                uint acc = above;
+                for (int j = 7; j >= 0; --j) {
+                    if (acc + counts[j] >= remaining) {
+                        decided[0] = (prefix << 8) | (8 * lane + uint(j));
+                        decided[1] = remaining - acc;
+                        break;
+                    }
+                    acc += counts[j];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = decided[0];
+        remaining = decided[1];
+    }
+
+    const uint threshold = prefix;
+    const uint skip =
+        atomic_load_explicit(&hist[threshold & 255u], memory_order_relaxed) - remaining;
+
+    uint hits = 0;
+    if (skip == 0) {
+        for (uint j = 0; j < PER; ++j) {
+            hits |= uint(((valid >> j) & 1u) && keys[j] >= threshold) << j;
+        }
+    } else {
+        uint ties = 0;
+        for (uint j = 0; j < PER; ++j) {
+            const uint tie = uint(((valid >> j) & 1u) && keys[j] == threshold);
+            ties |= tie << j;
+            const uint simd_ties = simd_sum(tie);
+            if (lane == 0) {
+                sg_counts[j][sg] = simd_ties;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint carry = 0;
+        for (uint j = 0; j < PER; ++j) {
+            const uint v = sg_counts[j][lane];
+            const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+            const uint tie = (ties >> j) & 1u;
+            const uint rank = carry + before + simd_prefix_exclusive_sum(tie);
+            hits |= uint(((valid >> j) & 1u) && (keys[j] > threshold || (tie && rank >= skip))) << j;
+            carry += simd_sum(v);
+        }
+    }
+
+    if (skip != 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < PER; ++j) {
+        const uint simd_hits = simd_sum((hits >> j) & 1u);
+        if (lane == 0) {
+            sg_counts[j][sg] = simd_hits;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device int* out_row = blocks + size_t(row) * uint(K);
+    uint carry = 0;
+    for (uint j = 0; j < PER; ++j) {
+        const uint v = sg_counts[j][lane];
+        const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+        const uint hit = (hits >> j) & 1u;
+        const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
+        if (hit) {
+            out_row[rank] = row_ids[j * TG + tid];
         }
         carry += simd_sum(v);
     }
@@ -870,6 +1187,209 @@ def decode_block_selection_scores_masks(
         return None
 
 
+def _decode_block_selection_merge_blocks(
+    cand_keys: mx.array,
+    cand_ids: mx.array,
+    *,
+    block_topk: int,
+    per_thread: int,
+    out_shape: tuple[int, ...],
+) -> mx.array | None:
+    """Run exact Stage-2 radix merge of chunked top-K candidates."""
+    rows = int(cand_keys.shape[0])
+    signature = ("merge_blocks", block_topk, per_thread)
+    if signature in _DECODE_SELECT_FAILED:
+        return None
+    try:
+        kernel = _DECODE_SELECT_KERNELS.get("merge_blocks")
+        if kernel is None:
+            kernel = mx.fast.metal_kernel(
+                name="omlx_qwen4_qsa_decode_select_merge_blocks",
+                input_names=["cand_keys", "cand_ids"],
+                output_names=["blocks"],
+                header=_DECODE_SELECT_HEADER,
+                source=_DECODE_SELECT_MERGE_BLOCKS_SOURCE,
+                ensure_row_contiguous=True,
+            )
+            _DECODE_SELECT_KERNELS["merge_blocks"] = kernel
+        result = kernel(
+            inputs=[cand_keys, cand_ids],
+            template=[("K", block_topk), ("PER", per_thread)],
+            grid=(_DECODE_SELECT_THREADS, rows, 1),
+            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
+            output_shapes=[out_shape],
+            output_dtypes=[mx.int32],
+        )[0]
+        if signature not in _DECODE_SELECT_VALIDATED:
+            mx.eval(result)
+            _DECODE_SELECT_VALIDATED.add(signature)
+        return result
+    except Exception as error:
+        _DECODE_SELECT_FAILED[signature] = str(error)
+        return None
+
+
+def _decode_block_selection_scores_blocks_chunked(
+    index_queries: mx.array,
+    pooled_keys: mx.array,
+    *,
+    heads: int,
+    rows: int,
+    head_dim: int,
+    past_len: int,
+    compress_ratio: int,
+    block_topk: int,
+    need_blocks: int,
+) -> mx.array | None:
+    """Exact 2-stage chunked fused score + radix top-K for >32,768 blocks."""
+    chunk_per = _DECODE_SELECT_CHUNK_PER
+    chunk_blocks = _DECODE_SELECT_CHUNK_BLOCKS
+    num_chunks = (need_blocks + chunk_blocks - 1) // chunk_blocks
+    merge_per = _select_per_thread(num_chunks * block_topk)
+    if merge_per is None:
+        return None
+    signature = (
+        "scores_blocks_rows_chunk",
+        index_queries.dtype,
+        heads,
+        head_dim,
+        block_topk,
+        compress_ratio,
+        chunk_per,
+    )
+    if signature in _DECODE_SELECT_FAILED:
+        return None
+    try:
+        kernel = _DECODE_SELECT_KERNELS.get("scores_blocks_rows_chunk")
+        if kernel is None:
+            kernel = mx.fast.metal_kernel(
+                name="omlx_qwen4_qsa_decode_score_select_blocks_chunk",
+                input_names=["iq", "pk", "divisor", "past_len"],
+                output_names=["cand_keys", "cand_ids"],
+                header=_DECODE_SELECT_HEADER,
+                source=_DECODE_SELECT_SCORES_ROWS_CHUNK_PROLOGUE
+                + _DECODE_SELECT_RADIX_CORE
+                + _DECODE_SELECT_CHUNK_STAGE1_EPILOGUE,
+                ensure_row_contiguous=True,
+            )
+            _DECODE_SELECT_KERNELS["scores_blocks_rows_chunk"] = kernel
+        past_array = mx.array([past_len], dtype=mx.int32)
+        cand_shape = (rows, num_chunks * block_topk)
+        cand_keys, cand_ids = kernel(
+            inputs=[index_queries, pooled_keys, _select_divisor(head_dim), past_array],
+            template=[
+                ("T", index_queries.dtype),
+                ("H", heads),
+                ("D_IDX", head_dim),
+                ("K", block_topk),
+                ("R", compress_ratio),
+                ("PER", chunk_per),
+            ],
+            grid=(_DECODE_SELECT_THREADS, rows, num_chunks),
+            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
+            output_shapes=[cand_shape, cand_shape],
+            output_dtypes=[mx.uint32, mx.int32],
+        )
+        if signature not in _DECODE_SELECT_VALIDATED:
+            mx.eval(cand_keys, cand_ids)
+            _DECODE_SELECT_VALIDATED.add(signature)
+        return _decode_block_selection_merge_blocks(
+            cand_keys,
+            cand_ids,
+            block_topk=block_topk,
+            per_thread=merge_per,
+            out_shape=(1, rows, block_topk),
+        )
+    except Exception as error:
+        _DECODE_SELECT_FAILED[signature] = str(error)
+        return None
+
+
+def _decode_block_selection_scores_blocks_tree_chunked(
+    index_queries: mx.array,
+    pooled_keys: mx.array,
+    local_pooled_keys: mx.array,
+    node_depth: mx.array,
+    *,
+    heads: int,
+    rows: int,
+    head_dim: int,
+    past_len: int,
+    compress_ratio: int,
+    block_topk: int,
+    need_blocks: int,
+) -> mx.array | None:
+    """Exact 2-stage chunked fused tree score + radix top-K for >32,768 blocks."""
+    chunk_per = _DECODE_SELECT_CHUNK_PER
+    chunk_blocks = _DECODE_SELECT_CHUNK_BLOCKS
+    num_chunks = (need_blocks + chunk_blocks - 1) // chunk_blocks
+    merge_per = _select_per_thread(num_chunks * block_topk)
+    if merge_per is None:
+        return None
+    signature = (
+        "scores_blocks_rows_tree_chunk",
+        index_queries.dtype,
+        heads,
+        head_dim,
+        block_topk,
+        compress_ratio,
+        chunk_per,
+    )
+    if signature in _DECODE_SELECT_FAILED:
+        return None
+    try:
+        kernel = _DECODE_SELECT_KERNELS.get("scores_blocks_rows_tree_chunk")
+        if kernel is None:
+            kernel = mx.fast.metal_kernel(
+                name="omlx_qwen4_qsa_decode_score_select_blocks_tree_chunk",
+                input_names=["iq", "pk", "local_pk", "node_depth", "divisor", "past_len"],
+                output_names=["cand_keys", "cand_ids"],
+                header=_DECODE_SELECT_HEADER,
+                source=_DECODE_SELECT_SCORES_ROWS_TREE_CHUNK_PROLOGUE
+                + _DECODE_SELECT_RADIX_CORE
+                + _DECODE_SELECT_CHUNK_STAGE1_EPILOGUE,
+                ensure_row_contiguous=True,
+            )
+            _DECODE_SELECT_KERNELS["scores_blocks_rows_tree_chunk"] = kernel
+        past_array = mx.array([past_len], dtype=mx.int32)
+        cand_shape = (rows, num_chunks * block_topk)
+        cand_keys, cand_ids = kernel(
+            inputs=[
+                index_queries,
+                pooled_keys,
+                local_pooled_keys,
+                node_depth.astype(mx.int32),
+                _select_divisor(head_dim),
+                past_array,
+            ],
+            template=[
+                ("T", index_queries.dtype),
+                ("H", heads),
+                ("D_IDX", head_dim),
+                ("K", block_topk),
+                ("R", compress_ratio),
+                ("PER", chunk_per),
+            ],
+            grid=(_DECODE_SELECT_THREADS, rows, num_chunks),
+            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
+            output_shapes=[cand_shape, cand_shape],
+            output_dtypes=[mx.uint32, mx.int32],
+        )
+        if signature not in _DECODE_SELECT_VALIDATED:
+            mx.eval(cand_keys, cand_ids)
+            _DECODE_SELECT_VALIDATED.add(signature)
+        return _decode_block_selection_merge_blocks(
+            cand_keys,
+            cand_ids,
+            block_topk=block_topk,
+            per_thread=merge_per,
+            out_shape=(1, rows, block_topk),
+        )
+    except Exception as error:
+        _DECODE_SELECT_FAILED[signature] = str(error)
+        return None
+
+
 def decode_block_selection_scores_blocks(
     index_queries: mx.array,
     pooled_keys: mx.array,
@@ -912,6 +1432,20 @@ def decode_block_selection_scores_blocks(
     need_blocks = (past_len + rows) // compress_ratio
     if not 0 < block_topk < min_blocks or int(pooled_keys.shape[1]) < need_blocks:
         return None
+    if need_blocks > _DECODE_SELECT_CHUNK_BLOCKS:
+        chunked = _decode_block_selection_scores_blocks_chunked(
+            index_queries,
+            pooled_keys,
+            heads=heads,
+            rows=rows,
+            head_dim=head_dim,
+            past_len=past_len,
+            compress_ratio=compress_ratio,
+            block_topk=block_topk,
+            need_blocks=need_blocks,
+        )
+        if chunked is not None:
+            return chunked
     per_thread = _select_per_thread(need_blocks)
     if per_thread is None:
         return None
@@ -1015,6 +1549,22 @@ def decode_block_selection_scores_blocks_tree(
     need_blocks = past_complete + 2
     if not 0 < block_topk < min_blocks or int(pooled_keys.shape[1]) < past_complete:
         return None
+    if need_blocks > _DECODE_SELECT_CHUNK_BLOCKS:
+        chunked = _decode_block_selection_scores_blocks_tree_chunked(
+            index_queries,
+            pooled_keys,
+            local_pooled_keys,
+            node_depth,
+            heads=heads,
+            rows=rows,
+            head_dim=head_dim,
+            past_len=past_len,
+            compress_ratio=compress_ratio,
+            block_topk=block_topk,
+            need_blocks=need_blocks,
+        )
+        if chunked is not None:
+            return chunked
     per_thread = _select_per_thread(need_blocks)
     if per_thread is None:
         return None
