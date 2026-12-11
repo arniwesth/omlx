@@ -3070,23 +3070,49 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 compress_ratio=ratio,
                 block_topk=indexer.block_topk,
             )
-            output = (
-                nax_sparse_gqa_verify_tree(
-                    queries,
-                    keys[..., :n_last, :],
-                    values[..., :n_last, :],
-                    selected_blocks,
-                    active_tree.depth,
-                    local_krow,
-                    q_offset=past_len,
-                    scale=self.scale,
-                    gate_q=gate_q,
+            if selected_blocks is None:
+                # Defensive MLX fallback for tree block selection (e.g. >2M tokens
+                # or when Metal selection is disabled): exact scores across shared
+                # committed blocks 0..past_complete-1 + per-node local blocks.
+                shared_scores = index_queries.astype(mx.float32) @ mx.expand_dims(
+                    raw_pooled_keys[:, :past_complete], axis=1
+                ).astype(mx.float32).transpose(0, 1, 3, 2)
+                shared_scores = mx.sum(mx.maximum(shared_scores, 0), axis=1) / math.sqrt(
+                    indexer.head_dim
                 )
-                if selected_blocks is not None
-                else None
+                iq_loc = index_queries[0].transpose(1, 0, 2).astype(mx.float32)
+                loc_scores = iq_loc @ pooled_loc.astype(mx.float32).transpose(0, 2, 1)
+                loc_scores = (
+                    mx.sum(mx.maximum(loc_scores, 0), axis=1)
+                    / math.sqrt(indexer.head_dim)
+                )[None]
+                all_scores = mx.concatenate([shared_scores, loc_scores], axis=-1)
+                total_blocks = past_complete + 2
+                complete = (
+                    past_len + active_tree.depth.astype(mx.int32) + 1
+                ) // ratio
+                valid = (
+                    mx.arange(total_blocks, dtype=mx.int32)[None, :]
+                    < complete[:, None]
+                )
+                all_scores = mx.where(valid[None], all_scores, -mx.inf)
+                selected_blocks = mx.sort(
+                    mx.argpartition(all_scores, kth=-indexer.block_topk, axis=-1)[
+                        ..., -indexer.block_topk :
+                    ].astype(mx.int32),
+                    axis=-1,
+                )
+            output = nax_sparse_gqa_verify_tree(
+                queries,
+                keys[..., :n_last, :],
+                values[..., :n_last, :],
+                selected_blocks,
+                active_tree.depth,
+                local_krow,
+                q_offset=past_len,
+                scale=self.scale,
+                gate_q=gate_q,
             )
-            if output is None:
-                raise RuntimeError("Qwen4 tree sparse QSA verify kernel unavailable")
         else:
             cache.update_indexer(
                 projected[:, :, indexer.n_heads :].squeeze(2), index_positions
@@ -3141,15 +3167,46 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if output is None:
             # Defensive fallback (cache already updated): attend selected blocks + causal tail directly.
             ratio = indexer.compress_ratio
-            row_idx = past_len + mx.arange(length, dtype=mx.int32)
-            complete = (row_idx + 1) // ratio
-            sel_tok = (
-                selected_blocks[..., None] * ratio
-                + mx.arange(ratio, dtype=mx.int32)
-            ).reshape(batch, length, indexer.block_topk * ratio)
-            tail = complete[None, :, None] * ratio + mx.arange(ratio - 1, dtype=mx.int32)
-            tail_valid = tail < (row_idx + 1)[None, :, None]
-            sel_all = mx.concatenate([sel_tok, mx.where(tail_valid, tail, 0)], axis=-1)
+            if use_tree:
+                row_idx = past_len + active_tree.depth.astype(mx.int32)
+                complete = (row_idx + 1) // ratio
+                past_base = past_complete * ratio
+                sel_raw = (
+                    selected_blocks[..., None] * ratio
+                    + mx.arange(ratio, dtype=mx.int32)
+                ).reshape(batch, length, indexer.block_topk * ratio)
+                sel_loc = mx.take_along_axis(
+                    local_krow[None],
+                    mx.clip(sel_raw - past_base, 0, 11),
+                    axis=-1,
+                )
+                sel_tok = mx.where(sel_raw < past_base, sel_raw, sel_loc)
+                tail_raw = complete[None, :, None] * ratio + mx.arange(
+                    ratio - 1, dtype=mx.int32
+                )
+                tail_valid = tail_raw < (row_idx + 1)[None, :, None]
+                tail_loc = mx.take_along_axis(
+                    local_krow[None],
+                    mx.clip(tail_raw - past_base, 0, 11),
+                    axis=-1,
+                )
+                sel_all = mx.concatenate(
+                    [sel_tok, mx.where(tail_valid, tail_loc, 0)], axis=-1
+                )
+            else:
+                row_idx = past_len + mx.arange(length, dtype=mx.int32)
+                complete = (row_idx + 1) // ratio
+                sel_tok = (
+                    selected_blocks[..., None] * ratio
+                    + mx.arange(ratio, dtype=mx.int32)
+                ).reshape(batch, length, indexer.block_topk * ratio)
+                tail = complete[None, :, None] * ratio + mx.arange(
+                    ratio - 1, dtype=mx.int32
+                )
+                tail_valid = tail < (row_idx + 1)[None, :, None]
+                sel_all = mx.concatenate(
+                    [sel_tok, mx.where(tail_valid, tail, 0)], axis=-1
+                )
             valid = mx.concatenate(
                 [mx.ones(sel_tok.shape, dtype=mx.bool_), tail_valid], axis=-1
             )
